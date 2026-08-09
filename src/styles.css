@@ -1,0 +1,936 @@
+/* ========================================
+   Sottora — Liquid Glass + Settings
+   ======================================== */
+
+/* Native Windows UI font stack used for offline reliability and fast rendering */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden;
+}
+
+/* ========================
+   HORIZONTAL COLLAPSE
+   ======================== */
+.collapse-horizontal {
+  /* Contract to a perfect 48x48 circle before vanishing */
+  width: 48px !important;
+  opacity: 0;
+  overflow: hidden !important;
+  /* Sync the 0.25s easing curve */
+  transition: width 0.25s cubic-bezier(0.5, 0, 0.2, 1), opacity 0.2s ease-in 0.05s;
+}
+
+/* Instantly fade inner content so text doesn't reflow/leak during width shrink */
+.collapse-horizontal>* {
+  opacity: 0 !important;
+  transition: opacity 0.08s ease-out !important;
+}
+
+.expand-horizontal {
+  animation: expandX 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+.pre-expand {
+  width: 48px !important;
+  opacity: 0 !important;
+}
+
+@keyframes expandX {
+  0% {
+    width: 48px;
+    opacity: 0;
+  }
+
+  15% {
+    opacity: 1;
+  }
+
+  100% {
+    width: 100%;
+    opacity: 1;
+  }
+}
+
+body {
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: 10px;
+  /* Transparent padding buffer for outer glow */
+  box-sizing: border-box;
+  overflow: hidden;
+  font-family: 'Inter', 'Segoe UI Variable Text', "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+  color: #fff;
+  user-select: none;
+  -webkit-user-select: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+/* Drag region covers the top title bar area */
+.drag-region {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  /* Make the draggable strip exactly cover the title area (approximately 30px) */
+  height: 30px;
+  z-index: 999;
+  /* Use native arrow cursor instead of grab to act like a real Windows titlebar */
+  cursor: default;
+  border-radius: 24px 24px 0 0;
+}
+
+/* ========================
+   LIQUID GLASS CONTAINER
+   ======================== */
+@property --angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.app-container {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+
+  /* Sleek pill shape - 48px height gives 24px radius */
+  border-radius: 24px;
+  /* CSS Pseudo-Glassmorphism: deep gradient */
+  background: linear-gradient(135deg, rgba(30, 33, 43, 0.92), rgba(15, 17, 23, 0.97));
+  isolation: isolate;
+  /* Outer and Inner glows + 1px inset glass rim (prevents the 1px gap issue caused by physical borders) */
+  box-shadow: 0px 0px 8px rgba(80, 255, 255, 0.25),
+    inset 0px 4px 30px rgba(80, 200, 255, 0.08),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/* Gradient glowing contour (Spinning via @property) */
+.bg-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  /* Size is driven directly by native 1:1 resolution applied in JS to prevent flexbox scaling distortion */
+  z-index: 0;
+  pointer-events: none;
+}
+
+.app-container::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 24px;
+  padding: 2px;
+  /* Thicker, premium neon tube */
+
+  /* Double sweeping beam layout never drops below 0.35 opacity so the frame stays unbroken */
+  background: conic-gradient(from var(--angle),
+      rgba(80, 200, 255, 0.45) 0%,
+      rgba(85, 215, 245, 0.85) 25%,
+      rgba(70, 220, 170, 0.45) 50%,
+      rgba(80, 225, 160, 0.85) 75%,
+      rgba(80, 200, 255, 0.45) 100%);
+
+  /* Static unmoving mask guarantees the 2px border is pristine and perfectly matched.
+     Using #000 prevents mask color channel bleeding on sub-pixel window drags. */
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+
+  /* Force dedicated GPU layer to prevent DWM subpixel clipping artifacts */
+  transform: translateZ(0);
+
+  /* Animate just the gradient math angle, not the DOM element */
+  animation: spinAngle 4s linear infinite;
+  pointer-events: none;
+  z-index: 10;
+}
+
+/* JS adds .render-paused to <html> when panel is off screen to stop conic-gradient animation */
+.render-paused .app-container::before {
+  animation-play-state: paused;
+}
+
+/* Respect the OS "reduce motion" setting for the same effect */
+@media (prefers-reduced-motion: reduce) {
+  .app-container::before {
+    animation: none;
+    background: rgba(80, 200, 255, 0.5);
+  }
+}
+
+@keyframes spinAngle {
+  0% {
+    --angle: 0deg;
+  }
+
+  100% {
+    --angle: 360deg;
+  }
+}
+
+
+
+/* ========================
+   WINDOW CONTROLS (Floating)
+   ======================== */
+.window-controls {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  display: flex;
+  gap: 8px;
+  z-index: 1000;
+}
+
+.btn-icon {
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.4);
+  border-radius: 50%;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s ease;
+}
+
+.btn-icon:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: white;
+}
+
+.btn-icon:active {
+  transform: scale(0.9);
+}
+
+.btn-icon.active {
+  background: rgba(255, 255, 255, 0.2);
+  color: white;
+}
+
+/* ========================
+   STATE VIEWS (Main)
+   ======================== */
+.view-main {
+  height: 48px;
+  width: 390px;
+  position: relative;
+  /* Rigid width prevents HTML reflow when JS truncates the parent window bounds during hide */
+  align-self: center;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.state-view {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  animation: fadeIn 0.3s ease-out;
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.hidden {
+  display: none !important;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Hotkey Badge */
+.hotkey-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 14px;
+  background: rgba(255, 255, 255, 0.03);
+  /* Extremely subtle inner pill */
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: rgba(200, 235, 255, 0.9);
+  cursor: pointer;
+  transition: all 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  position: relative;
+  z-index: 1000;
+}
+
+.hotkey-badge:hover {
+  background: rgba(255, 255, 255, 0.14);
+  transform: scale(1.02);
+}
+
+.hotkey-badge:active {
+  transform: scale(0.98);
+}
+
+/* Recording */
+.waveform {
+  width: 100%;
+  height: 48px;
+  position: absolute;
+  top: 0px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+
+
+.status-gradient {
+  font-size: 13px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.7);
+  letter-spacing: 0.5px;
+}
+
+
+
+/* Transcribing */
+.transcribing-indicator {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+/* --- Quantum Spinner --- */
+.quantum-spinner {
+  position: relative;
+  width: 20px;
+  height: 20px;
+}
+
+.ring-outer,
+.ring-inner {
+  position: absolute;
+  border-radius: 50%;
+  border: 2px solid transparent;
+}
+
+.ring-outer {
+  inset: 0;
+  border-top-color: rgba(80, 255, 255, 0.9);
+  border-bottom-color: rgba(140, 120, 255, 0.9);
+  animation: spinOuter 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.ring-inner {
+  inset: 3px;
+  border-left-color: rgba(80, 255, 255, 0.6);
+  border-right-color: rgba(140, 120, 255, 0.6);
+  animation: spinInner 1s cubic-bezier(0.4, 0, 0.2, 1) infinite reverse;
+}
+
+@keyframes spinOuter {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+
+  50% {
+    transform: rotate(180deg) scale(1.1);
+  }
+
+  100% {
+    transform: rotate(360deg) scale(1);
+  }
+}
+
+@keyframes spinInner {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+
+  50% {
+    transform: rotate(180deg) scale(0.85);
+  }
+
+  100% {
+    transform: rotate(360deg) scale(1);
+  }
+}
+
+/* --- Shimmering Gradient Text --- */
+.status-gradient {
+  font-size: 13px;
+  font-weight: 600;
+  background: linear-gradient(90deg,
+      rgba(255, 255, 255, 0.5) 0%,
+      rgba(80, 255, 255, 1) 30%,
+      rgba(180, 140, 255, 1) 60%,
+      rgba(255, 255, 255, 0.5) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  animation: shimmerText 2s ease-in-out infinite;
+}
+
+@keyframes shimmerText {
+  0% {
+    background-position: 100% 50%;
+  }
+
+  100% {
+    background-position: -100% 50%;
+  }
+}
+
+.error-indicator {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.error-label {
+  font-size: 13px;
+  color: #FF3B30;
+  font-weight: 500;
+}
+
+/* ========================
+   SETTINGS PANEL (Collapsible inner view)
+   ======================== */
+.view-settings {
+  flex: 1;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  background: rgba(0, 0, 0, 0.2);
+  padding: 16px 24px;
+  box-shadow: inset 0 20px 20px -20px rgba(0, 0, 0, 0.3);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.settings-panel {
+  min-height: 360px;
+  /* Dynamic height to accommodate new UI toggles smoothly */
+  padding-bottom: 24px;
+  opacity: 0;
+  transition: opacity 0.2s ease-in;
+  /* Slight delay so we fade in only when expansion starts */
+  transition-delay: 0.1s;
+}
+
+/* When parent gains .settings-open, fade in content */
+#panel.settings-open .settings-panel {
+  opacity: 1;
+}
+
+
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.setting-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.setting-select,
+.setting-input {
+  background: rgba(255, 255, 255, 0.06);
+  color: white;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  width: 170px;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+.setting-select:hover,
+.setting-input:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.setting-select:focus,
+.setting-input:focus {
+  border-color: rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.setting-select option {
+  background: #1c1c20;
+  color: white;
+}
+
+.server-status {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 7px;
+  background: rgba(255, 255, 255, 0.3);
+  flex-shrink: 0;
+}
+
+.status-dot.loading {
+  background: #FF9500;
+  animation: pulse-dot-status 1.5s infinite;
+}
+
+.status-dot.online {
+  background: #34C759;
+  box-shadow: 0 0 6px rgba(52, 199, 89, 0.6);
+}
+
+.status-dot.offline {
+  background: #FF3B30;
+  box-shadow: 0 0 6px rgba(255, 59, 48, 0.6);
+}
+
+@keyframes pulse-dot-status {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(0.85); }
+}
+
+.btn-save {
+  width: 100%;
+  padding: 10px;
+  margin-top: 20px;
+  background: rgba(255, 255, 255, 0.12);
+  color: white;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-save:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.btn-save:active {
+  transform: scale(0.97);
+}
+
+/* Hotkey Recorder Button */
+.hotkey-recorder {
+  background: rgba(255, 255, 255, 0.06);
+  color: white;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  min-width: 170px;
+  text-align: center;
+  transition: all 0.2s;
+  position: relative;
+}
+
+.hotkey-recorder .hotkey-hint {
+  display: none;
+  color: rgba(80, 220, 180, 0.8);
+}
+
+.hotkey-recorder:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.hotkey-recorder.recording {
+  border-color: rgba(80, 220, 180, 0.6);
+  background: rgba(80, 220, 180, 0.08);
+  animation: pulse-border 1.5s ease-in-out infinite;
+}
+
+.hotkey-recorder.recording .hotkey-value {
+  display: none;
+}
+
+.hotkey-recorder.recording .hotkey-hint {
+  display: inline;
+}
+
+@keyframes pulse-border {
+
+  0%,
+  100% {
+    border-color: rgba(80, 220, 180, 0.3);
+  }
+
+  50% {
+    border-color: rgba(80, 220, 180, 0.7);
+  }
+}
+
+/* A setting the current build/machine cannot offer (e.g. CUDA on a CPU-only release) */
+.setting-disabled {
+  opacity: 0.4;
+}
+
+.setting-disabled .toggle-slider {
+  cursor: not-allowed;
+}
+
+/* Toggle Switch */
+.toggle-switch {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.toggle-slider {
+  position: absolute;
+  cursor: pointer;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 22px;
+  transition: 0.3s;
+}
+
+.toggle-slider::before {
+  content: "";
+  position: absolute;
+  height: 16px;
+  width: 16px;
+  left: 3px;
+  bottom: 3px;
+  background: rgba(255, 255, 255, 0.5);
+  border-radius: 50%;
+  transition: 0.3s;
+}
+
+.toggle-switch input:checked+.toggle-slider {
+  background: rgba(80, 220, 170, 0.4);
+}
+
+.toggle-switch input:checked+.toggle-slider::before {
+  transform: translateX(18px);
+  background: rgba(80, 255, 200, 0.9);
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 10px;
+}
+
+/* ========================
+   SETTINGS SECTIONS
+   ======================== */
+.settings-section {
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.settings-section:last-of-type {
+  border-bottom: none;
+  margin-bottom: 0;
+}
+
+.section-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.45);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 14px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+}
+
+/* ========================
+   DICTIONARY TAGS
+   ======================== */
+.dict-input {
+  width: 100%;
+  margin-bottom: 6px;
+  font-size: 12px !important;
+}
+
+.dict-tags-container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 80px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+
+.dict-tags-container:empty {
+  display: none;
+}
+
+.dict-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 12px;
+  background: rgba(80, 220, 170, 0.08);
+  border: 1px solid rgba(80, 220, 170, 0.25);
+  color: rgba(200, 255, 230, 0.85);
+  font-size: 11px;
+  font-weight: 500;
+  transition: all 0.2s ease;
+  cursor: default;
+  white-space: nowrap;
+}
+
+.dict-tag:hover {
+  background: rgba(80, 220, 170, 0.15);
+  border-color: rgba(80, 220, 170, 0.5);
+}
+
+.dict-tag.filtered-out {
+  display: none;
+}
+
+.dict-tag-remove {
+  cursor: pointer;
+  opacity: 0.5;
+  font-size: 13px;
+  line-height: 1;
+  transition: opacity 0.15s;
+  font-weight: bold;
+  color: rgba(255, 100, 100, 0.8);
+}
+
+.dict-tag-remove:hover {
+  opacity: 1;
+}
+
+.dict-counter {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.25);
+  font-weight: 400;
+}
+
+.dict-filter-hint {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.3);
+  margin-top: 2px;
+  font-style: italic;
+}
+
+
+
+/* ========================
+   SETTINGS STATUS BAR
+   ======================== */
+.settings-statusbar {
+  text-align: center;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.2);
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.03);
+  letter-spacing: 0.3px;
+}
+
+.btn-reset-settings {
+  background: none;
+  border: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 60, 60, 0.6);
+  cursor: pointer;
+  text-decoration: none;
+  padding: 4px;
+  transition: color 0.2s;
+  outline: none;
+  font-family: inherit;
+}
+
+.btn-reset-settings:hover {
+  color: rgba(255, 60, 60, 0.9);
+}
+
+
+
+@keyframes spin-anim {
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-anim {
+  animation: spin-anim 1s linear infinite;
+}
+
+/* Progress Bar container for Model Downloads */
+.progress-bar-container {
+  width: 100%;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  margin-top: 10px;
+  overflow: hidden;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.progress-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, rgba(80, 255, 200, 0.4) 0%, rgba(100, 240, 255, 0.4) 100%);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0%;
+  transition: width 0.3s ease-out;
+}
+
+.progress-bar-text {
+  font-size: 11px;
+  color: white;
+  font-weight: 500;
+  z-index: 2;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+
+.model-status-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.model-status-text {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.model-status-text.installed {
+  color: #34C759;
+}
+
+.model-status-text.not-installed {
+  color: #FF9500;
+}
+
+.btn-download-model {
+  background: rgba(80, 255, 200, 0.15);
+  border: 1px solid rgba(80, 255, 200, 0.3);
+  color: #50ffc8;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-download-model:hover {
+  background: rgba(80, 255, 200, 0.25);
+  border-color: rgba(80, 255, 200, 0.5);
+}
+
+.btn-download-model:active {
+  transform: scale(0.95);
+}
+
+.btn-download-model:disabled {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.3);
+  cursor: not-allowed;
+}
+
+.btn-delete-model {
+  background: rgba(255, 59, 48, 0.15);
+  border: 1px solid rgba(255, 59, 48, 0.3);
+  color: #ff453a;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-delete-model:hover {
+  background: rgba(255, 59, 48, 0.25);
+  border-color: rgba(255, 59, 48, 0.5);
+}
+
+.btn-delete-model:active {
+  transform: scale(0.95);
+}
+
+.btn-delete-model:disabled {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.3);
+  cursor: not-allowed;
+}

@@ -1,0 +1,12 @@
+# Normalise line endings so the repository stores LF regardless of who commits,
+# while Windows working copies still get CRLF where it matters.
+* text=auto eol=lf
+
+# PowerShell is happiest with CRLF on Windows
+*.ps1 text eol=crlf
+
+# Never touch binaries
+*.png  binary
+*.ico  binary
+*.icns binary
+*.woff2 binary

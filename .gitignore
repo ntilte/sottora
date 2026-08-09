@@ -1,0 +1,42 @@
+# Build output
+/dist/
+/build/
+/release/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Produced binaries
+/*.exe
+*.msi
+*.exe.backup
+
+# Python
+.venv-*/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Node
+node_modules/
+
+# Logs and scratch
+*.log
+*.local
+
+# Scaffolding left behind by agent runs
+.agents/
+ORIGINAL_REQUEST.md
+PROJECT.md
+
+# Editors
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# OS
+.DS_Store
+Thumbs.db
