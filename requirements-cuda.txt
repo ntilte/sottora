@@ -1,0 +1,12 @@
+# Sottora transcription server — CUDA build.
+#
+# Everything from the CPU build, plus the NVIDIA runtime libraries. These are what make the
+# CUDA release roughly 1.5 GB larger than the CPU one, which is why the two are shipped
+# separately rather than as a single download.
+#
+# Requires an NVIDIA GPU with a driver supporting CUDA 12.
+
+-r requirements.txt
+
+nvidia-cublas-cu12==12.9.1.4
+nvidia-cudnn-cu12==9.20.0.48
