@@ -152,6 +152,22 @@ fn find_dev_script() -> Option<PathBuf> {
     }
 }
 
+/// Where the transcription server's stdout and stderr are written.
+fn server_log_path(app: &tauri::AppHandle) -> PathBuf {
+    let mut path = get_app_data_dir(app);
+    path.push("server.log");
+    path
+}
+
+/// Last non-empty lines of that log, so a failure can be shown instead of guessed at.
+fn server_log_tail(app: &tauri::AppHandle, lines: usize) -> String {
+    let Ok(text) = fs::read_to_string(server_log_path(app)) else {
+        return String::new();
+    };
+    let all: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
 fn get_server_command(
     app: &tauri::AppHandle,
     port: u16,
@@ -179,9 +195,25 @@ fn get_server_command(
         .arg("--data-dir")
         .arg(&data_dir)
         .env("WHISPER_MODEL", model_str)
-        .env("WHISPER_DEVICE", device_str)
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
+        .env("WHISPER_DEVICE", device_str);
+
+    // Send the server's output to a log file. It used to be inherited, but a windowed app has
+    // no console attached, so every Python traceback went nowhere and a dead server left no
+    // trace of why it died.
+    match std::fs::File::create(server_log_path(app)) {
+        Ok(log) => {
+            let err = log.try_clone();
+            cmd.stdout(std::process::Stdio::from(log));
+            match err {
+                Ok(e) => cmd.stderr(std::process::Stdio::from(e)),
+                Err(_) => cmd.stderr(std::process::Stdio::null()),
+            };
+        }
+        Err(_) => {
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -399,7 +431,40 @@ fn type_text(text: String, press_enter: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn check_server(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+async fn check_server(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    // A server that spawned and then crashed used to be indistinguishable from a slow one:
+    // the UI sat on "still starting" forever with nothing to act on. Notice the exit and
+    // surface the reason, which is what someone on another machine actually needs.
+    let exit_code = {
+        let mut slot = state.server_process.lock().map_err(|e| e.to_string())?;
+        match slot.as_mut().map(|c| c.try_wait()) {
+            Some(Ok(Some(status))) => {
+                *slot = None;
+                Some(status.code().unwrap_or(-1))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(code) = exit_code {
+        let mut message = format!(
+            "Компонент распознавания речи неожиданно завершился (код {}).\n\n\
+             Обычно это блокировка антивирусом или неполная распаковка архива — \
+             распакуйте его целиком, не перетаскивая отдельные файлы.",
+            code
+        );
+        let tail = server_log_tail(&app, 12);
+        if !tail.is_empty() {
+            message.push_str("\n\nПоследние строки журнала:\n");
+            message.push_str(&tail);
+        }
+        *state.server_error.lock().map_err(|e| e.to_string())? = Some(message);
+        return Ok(false);
+    }
+
     let port = *state.port.lock().map_err(|e| e.to_string())?;
     let url = build_url(port);
     transcribe::check_health(&url).await
@@ -788,8 +853,44 @@ fn toggle_settings_size(app: tauri::AppHandle, expand: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Show a native message box. Used before Tauri exists, so it cannot go through the dialog plugin.
+#[cfg(target_os = "windows")]
+fn native_error_box(title: &str, text: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    unsafe {
+        MessageBoxW(
+            HWND::default(),
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// The portable build ships no WebView2 bootstrapper, unlike the installer. Without the runtime
+/// Tauri cannot create a window at all, and the app would simply vanish on launch.
+#[cfg(target_os = "windows")]
+fn ensure_webview2() {
+    if tauri::webview_version().is_ok() {
+        return;
+    }
+    native_error_box(
+        "Sottora: не хватает компонента Windows",
+        "Не установлен Microsoft Edge WebView2 Runtime — без него приложение не может \
+         открыть своё окно.\n\n\
+         Скачайте его бесплатно с сайта Microsoft (запрос \"WebView2 Runtime\"), \
+         либо установите Sottora через установщик — он ставит этот компонент сам.",
+    );
+    std::process::exit(1);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    ensure_webview2();
+
     let plugin_builder = tauri_plugin_global_shortcut::Builder::new();
 
     tauri::Builder::default()

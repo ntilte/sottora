@@ -484,6 +484,8 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
       serverFatalError = null;
+      // A restart cleared the fault, so allow the dialog again if it ever comes back
+      fatalDialogShown = false;
     } catch (e) { /* older backend without the command */ }
 
     let ok = false;
@@ -504,8 +506,29 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    // Server process is up but the model is still downloading or loading — show progress
     serverOnline = false;
+
+    // The server can also be alive but unable to load a model at all — a failed download,
+    // a blocked connection, a corrupted cache. That reports status "error", which used to
+    // look exactly like "still loading" and left the UI spinning forever.
+    try {
+      const res = await fetch(`http://127.0.0.1:${currentPort}/health`);
+      if (res.ok) {
+        const health = await res.json();
+        if (health.status === 'error') {
+          serverFatalError =
+            'Не удалось загрузить модель распознавания.\n\n' +
+            (health.error || 'Причина неизвестна.') +
+            '\n\nПроверьте подключение к интернету — модель скачивается при первом запуске.';
+          stopBgPoll();
+          setStatus('offline', 'Ошибка модели');
+          showFatalDialog();
+          return;
+        }
+      }
+    } catch (e) { /* server not answering yet */ }
+
+    // Otherwise the model really is still downloading or loading — show progress
     if (!settingsOpen) return;
 
     try {
