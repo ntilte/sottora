@@ -1,5 +1,6 @@
 mod audio;
 mod clipboard;
+mod groq;
 mod transcribe;
 
 use audio::AudioRecorder;
@@ -35,6 +36,8 @@ struct Settings {
     prompt: String,
     translate_prompt: String,
     translate_to_english: bool,
+    /// "local" (faster-whisper server) or "groq" (cloud API).
+    engine: String,
 }
 
 impl Default for Settings {
@@ -52,6 +55,7 @@ impl Default for Settings {
             prompt: "".to_string(),
             translate_prompt: "".to_string(),
             translate_to_english: false,
+            engine: "local".to_string(),
         }
     }
 }
@@ -106,6 +110,7 @@ fn snapshot_settings(state: &AppState) -> Settings {
         prompt: state.prompt.lock().unwrap().clone(),
         translate_prompt: state.translate_prompt.lock().unwrap().clone(),
         translate_to_english: *state.translate_to_english.lock().unwrap(),
+        engine: state.engine.lock().unwrap().clone(),
     }
 }
 
@@ -285,11 +290,18 @@ struct AppState {
     prompt: Mutex<String>,
     translate_prompt: Mutex<String>,
     translate_to_english: Mutex<bool>,
+    engine: Mutex<String>,
+    /// False after the user unloads the local model (or switches to Groq): the server is
+    /// stopped on purpose and must not be reported as crashed or restarted behind their back.
+    server_wanted: Mutex<bool>,
     server_process: Mutex<Option<Child>>,
     /// Why the transcription server could not be started, if it could not be.
     /// Surfaced to the UI so a broken install reports itself instead of looking like a slow one.
     server_error: Mutex<Option<String>>,
 }
+
+/// Tray menu entry that unloads or loads the local model; its label follows the state.
+struct TrayModelItem(tauri::menu::MenuItem<tauri::Wry>);
 
 lazy_static::lazy_static! {
     static ref LAST_HOTKEY_TIME: Mutex<Option<Instant>> = Mutex::new(None);
@@ -317,6 +329,7 @@ fn spawn_server(app: &tauri::AppHandle) {
 
     // Reap the previous child first, otherwise the new one fights it for the same port
     kill_server(&state);
+    *state.server_wanted.lock().unwrap() = true;
 
     let (port, model_str, device_str) = (
         *state.port.lock().unwrap(),
@@ -403,6 +416,15 @@ async fn stop_recording(
         state.prompt.lock().map_err(|e| e.to_string())?.clone()
     };
 
+    let engine = state.engine.lock().map_err(|e| e.to_string())?.clone();
+    if engine == "groq" {
+        let key = groq::read_key().ok_or_else(|| "Не задан API-ключ Groq".to_string())?;
+        return groq::transcribe(wav_bytes, &key, &language, &prompt, translate).await;
+    }
+    if !*state.server_wanted.lock().map_err(|e| e.to_string())? {
+        return Err("Модель выгружена".to_string());
+    }
+
     transcribe::transcribe_audio(wav_bytes, &server_url, &language, &prompt, translate).await
 }
 
@@ -435,6 +457,15 @@ async fn check_server(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, String> {
+    // In cloud mode "ready" means "we have a key"; whether Groq is reachable shows on first use.
+    if state.engine.lock().map_err(|e| e.to_string())?.as_str() == "groq" {
+        return Ok(groq::read_key().is_some());
+    }
+    // Unloaded on purpose: not ready, but also not an error to report.
+    if !*state.server_wanted.lock().map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+
     // A server that spawned and then crashed used to be indistinguishable from a slow one:
     // the UI sat on "still starting" forever with nothing to act on. Notice the exit and
     // surface the reason, which is what someone on another machine actually needs.
@@ -658,6 +689,107 @@ fn update_settings(
     save_settings_to_disk(&app, &snapshot_settings(&state));
 
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct EngineStatus {
+    engine: String,
+    /// The local server is running or starting (i.e. not unloaded on purpose).
+    local_loaded: bool,
+    has_groq_key: bool,
+}
+
+fn engine_status(state: &AppState) -> EngineStatus {
+    EngineStatus {
+        engine: state.engine.lock().unwrap().clone(),
+        local_loaded: *state.server_wanted.lock().unwrap(),
+        has_groq_key: groq::read_key().is_some(),
+    }
+}
+
+/// Keep the tray item's label in step with the model state and tell the UI to refresh.
+fn on_engine_state_changed(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let is_groq = state.engine.lock().unwrap().as_str() == "groq";
+    let loaded = *state.server_wanted.lock().unwrap();
+    if let Some(item) = app.try_state::<TrayModelItem>() {
+        let label = if is_groq {
+            "☁️ Режим Groq API"
+        } else if loaded {
+            "⏏️ Выгрузить модель"
+        } else {
+            "📥 Загрузить модель"
+        };
+        let _ = item.0.set_text(label);
+        let _ = item.0.set_enabled(!is_groq);
+    }
+    let _ = app.emit("engine-changed", ());
+}
+
+/// Stop the local server entirely: frees all VRAM (including the CUDA context), RAM and CPU.
+fn unload_local(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    *state.server_wanted.lock().unwrap() = false;
+    kill_server(&state);
+    *state.server_error.lock().unwrap() = None;
+    on_engine_state_changed(app);
+}
+
+/// Start the local server unless it is already running or starting.
+fn load_local(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let running = *state.server_wanted.lock().unwrap()
+        && state.server_process.lock().unwrap().is_some();
+    if !running {
+        spawn_server(app);
+    }
+    on_engine_state_changed(app);
+}
+
+#[tauri::command]
+fn get_engine_status(state: tauri::State<'_, AppState>) -> EngineStatus {
+    engine_status(&state)
+}
+
+#[tauri::command]
+fn unload_local_model(app: tauri::AppHandle) {
+    unload_local(&app);
+}
+
+#[tauri::command]
+fn load_local_model(app: tauri::AppHandle) -> Result<(), String> {
+    if app.state::<AppState>().engine.lock().unwrap().as_str() == "groq" {
+        return Err("Сначала переключитесь на локальный режим".to_string());
+    }
+    load_local(&app);
+    Ok(())
+}
+
+/// Switch between the local model and the Groq API. Going to Groq unloads the local model,
+/// which is the whole point of the cloud mode; coming back loads it again.
+#[tauri::command]
+fn set_engine(app: tauri::AppHandle, engine: String) -> Result<EngineStatus, String> {
+    if engine != "local" && engine != "groq" {
+        return Err(format!("Unknown engine: {}", engine));
+    }
+    let state = app.state::<AppState>();
+    *state.engine.lock().map_err(|e| e.to_string())? = engine.clone();
+    save_settings_to_disk(&app, &snapshot_settings(&state));
+
+    if engine == "groq" {
+        unload_local(&app);
+    } else {
+        load_local(&app);
+    }
+    Ok(engine_status(&state))
+}
+
+/// Save the Groq key to Windows Credential Manager (blank removes it).
+#[tauri::command]
+fn set_groq_key(app: tauri::AppHandle, key: String) -> Result<EngineStatus, String> {
+    groq::write_key(&key)?;
+    on_engine_state_changed(&app);
+    Ok(engine_status(&app.state::<AppState>()))
 }
 
 #[tauri::command]
@@ -942,6 +1074,8 @@ pub fn run() {
             prompt: Mutex::new("".to_string()),
             translate_prompt: Mutex::new("".to_string()),
             translate_to_english: Mutex::new(false),
+            engine: Mutex::new("local".to_string()),
+            server_wanted: Mutex::new(false),
             server_process: Mutex::new(None),
             server_error: Mutex::new(None),
         })
@@ -962,6 +1096,11 @@ pub fn run() {
             hide_window,
             toggle_settings_size,
             show_window,
+            get_engine_status,
+            unload_local_model,
+            load_local_model,
+            set_engine,
+            set_groq_key,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -982,6 +1121,7 @@ pub fn run() {
                 *state.prompt.lock().unwrap() = saved.prompt.clone();
                 *state.translate_prompt.lock().unwrap() = saved.translate_prompt.clone();
                 *state.translate_to_english.lock().unwrap() = saved.translate_to_english;
+                *state.engine.lock().unwrap() = saved.engine.clone();
             }
 
             // Reconcile saved autostart setting with current OS autostart registration state.
@@ -1018,12 +1158,16 @@ pub fn run() {
             let settings_item = MenuItemBuilder::with_id("settings", "⚙️ Настройки").build(app)?;
             let restart_item =
                 MenuItemBuilder::with_id("restart", "🔄 Перезапустить сервер").build(app)?;
+            let model_item =
+                MenuItemBuilder::with_id("model", "⏏️ Выгрузить модель").build(app)?;
+            app.manage(TrayModelItem(model_item.clone()));
             let quit_item = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
 
             let menu = MenuBuilder::new(app)
                 .item(&toggle_item)
                 .separator()
                 .item(&settings_item)
+                .item(&model_item)
                 .item(&restart_item)
                 .separator()
                 .item(&quit_item)
@@ -1055,8 +1199,24 @@ pub fn run() {
                             }
                         }
                         "restart" => {
-                            let _ = app.emit("restart-server", ());
-                            spawn_server(app);
+                            // Restarting loads the model again, which would defeat cloud mode
+                            let is_local =
+                                app.state::<AppState>().engine.lock().unwrap().as_str() == "local";
+                            if is_local {
+                                let _ = app.emit("restart-server", ());
+                                spawn_server(app);
+                                on_engine_state_changed(app);
+                            }
+                        }
+                        "model" => {
+                            let state = app.state::<AppState>();
+                            let is_local = state.engine.lock().unwrap().as_str() == "local";
+                            let loaded = *state.server_wanted.lock().unwrap();
+                            if is_local && loaded {
+                                unload_local(app);
+                            } else if is_local {
+                                load_local(app);
+                            }
                         }
                         "quit" => {
                             // Kill the Python server before exiting
@@ -1090,7 +1250,11 @@ pub fn run() {
             // -----------------------------------------------------
             // Initial Spawn (on boot)
             // -----------------------------------------------------
-            spawn_server(&app_handle);
+            // In cloud mode the local model is never loaded at all.
+            if saved.engine != "groq" {
+                spawn_server(&app_handle);
+            }
+            on_engine_state_changed(&app_handle);
 
             // JS frontend will explicitly invoke show_window() when ready to prevent blank flashes.
 

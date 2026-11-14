@@ -213,6 +213,64 @@ document.addEventListener('DOMContentLoaded', () => {
   // --- Hotkey ---
   let lastHotkeyTime = 0;
 
+  // --- Engine (local model vs Groq API) ---
+  // Mirrors the backend; refreshed on every poll and whenever the backend emits engine-changed.
+  let engineStatus = { engine: 'local', local_loaded: true, has_groq_key: false };
+  const settingEngine = document.getElementById('settingEngine');
+  const settingGroqKey = document.getElementById('settingGroqKey');
+  const memStatusText = document.getElementById('memStatusText');
+  const btnToggleLoaded = document.getElementById('btnToggleLoaded');
+
+  async function fetchEngineStatus() {
+    try { engineStatus = await invoke('get_engine_status'); } catch (e) { /* keep last known */ }
+    return engineStatus;
+  }
+
+  function renderEngineUi() {
+    const isGroq = engineStatus.engine === 'groq';
+    if (settingsView) settingsView.classList.toggle('engine-groq', isGroq);
+    if (settingEngine) settingEngine.value = engineStatus.engine;
+
+    if (settingGroqKey) {
+      // The saved key is never sent back to the page — only whether one exists.
+      settingGroqKey.placeholder = engineStatus.has_groq_key ? '•••••••• сохранён' : 'gsk_…  + Enter';
+    }
+
+    if (memStatusText && btnToggleLoaded) {
+      if (!engineStatus.local_loaded) {
+        memStatusText.textContent = 'Выгружена';
+        memStatusText.className = 'model-status-text not-installed';
+        btnToggleLoaded.textContent = 'Загрузить';
+        btnToggleLoaded.className = 'btn-download-model';
+        btnToggleLoaded.title = 'Запустить локальное распознавание';
+      } else {
+        memStatusText.textContent = serverOnline ? '✓ Загружена' : 'Загрузка…';
+        memStatusText.className = 'model-status-text ' + (serverOnline ? 'installed' : '');
+        btnToggleLoaded.textContent = 'Выгрузить';
+        btnToggleLoaded.className = 'btn-delete-model';
+        btnToggleLoaded.title = 'Освободить видеопамять и ОЗУ, не закрывая программу';
+      }
+    }
+
+    // Downloading a model goes through the local server, so it needs the model loaded.
+    if (btnDownloadModel && !isDownloading) {
+      btnDownloadModel.disabled = !engineStatus.local_loaded;
+      if (!engineStatus.local_loaded) btnDownloadModel.title = 'Сначала загрузите модель в память';
+    }
+    // In cloud mode an undownloaded local model must not block saving other settings.
+    if (isGroq && btnSaveSettings) {
+      btnSaveSettings.disabled = false;
+      btnSaveSettings.title = '';
+    }
+
+    lastStatusBarArgs && updateStatusBar(...lastStatusBarArgs);
+  }
+
+  async function refreshEngine() {
+    await fetchEngineStatus();
+    renderEngineUi();
+  }
+
   // Report an unrecoverable startup failure once per run, never on a loop
   let fatalDialogShown = false;
   async function showFatalDialog() {
@@ -244,6 +302,19 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!serverOnline) {
           // Ask once right now instead of waiting up to 3s for the next background poll
           try { serverOnline = await invoke('check_server'); } catch (e) { serverOnline = false; }
+        }
+
+        // Not-ready states the user chose on purpose: say what to do, don't pretend it's starting.
+        if (!serverOnline) {
+          await fetchEngineStatus();
+          if (engineStatus.engine === 'groq') {
+            setState(State.ERROR, { message: 'Укажите API-ключ Groq в настройках' });
+            return;
+          }
+          if (!engineStatus.local_loaded) {
+            setState(State.ERROR, { message: 'Модель выгружена (трей → Загрузить)' });
+            return;
+          }
         }
 
         // A broken install can never recover by waiting, so say so properly and loudly
@@ -470,6 +541,26 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function pollServerOnce() {
+    // States that waiting cannot change (cloud mode, model unloaded on purpose) stop the poll;
+    // the backend's engine-changed event restarts it when the user changes them.
+    await fetchEngineStatus();
+    if (engineStatus.engine === 'groq') {
+      serverOnline = engineStatus.has_groq_key;
+      stopBgPoll();
+      if (settingsOpen) {
+        setStatus(serverOnline ? 'online' : 'offline', serverOnline ? 'Groq API' : 'Нет API-ключа Groq');
+      }
+      renderEngineUi();
+      return;
+    }
+    if (!engineStatus.local_loaded) {
+      serverOnline = false;
+      stopBgPoll();
+      if (settingsOpen) setStatus('offline', 'Модель выгружена');
+      renderEngineUi();
+      return;
+    }
+
     // Check backend server error state on poll.
     try {
       const fatal = await invoke('get_server_error');
@@ -503,10 +594,12 @@ document.addEventListener('DOMContentLoaded', () => {
       stopBgPoll();
       if (settingsOpen) setStatus('online', 'Онлайн');
       refreshCudaAvailability();
+      renderEngineUi();
       return;
     }
 
     serverOnline = false;
+    renderEngineUi();
 
     // The server can also be alive but unable to load a model at all — a failed download,
     // a blocked connection, a corrupted cache. That reports status "error", which used to
@@ -603,6 +696,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {
       console.error('[Sottora] Error checking model status:', e);
     }
+    // Re-apply engine-dependent overrides (cloud mode never blocks Save, unloaded blocks Download)
+    renderEngineUi();
   }
 
   async function updateModelOptionsLabels() {
@@ -878,12 +973,20 @@ document.addEventListener('DOMContentLoaded', () => {
     try { appVersion = await window.__TAURI__.app.getVersion(); } catch (e) { }
   })();
 
+  let lastStatusBarArgs = null;
   function updateStatusBar(model, device) {
+    lastStatusBarArgs = [model, device];
+    if (settingsStatusbar && engineStatus.engine === 'groq') {
+      const version = appVersion ? ` • v${appVersion}` : '';
+      settingsStatusbar.textContent = `Groq API • whisper-large-v3-turbo${version}`;
+      return;
+    }
     if (settingsStatusbar) {
       const modelName = model || 'medium';
       const deviceName = (device === 'cuda') ? 'CUDA' : 'CPU';
       const version = appVersion ? ` • v${appVersion}` : '';
-      settingsStatusbar.textContent = `${modelName.charAt(0).toUpperCase() + modelName.slice(1)} • ${deviceName}${version}`;
+      const unloaded = engineStatus.local_loaded ? '' : ' • выгружена';
+      settingsStatusbar.textContent = `${modelName.charAt(0).toUpperCase() + modelName.slice(1)} • ${deviceName}${unloaded}${version}`;
     }
   }
 
@@ -928,6 +1031,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // Update model labels and check status of selected model
       await updateModelOptionsLabels();
       await checkSelectedModelStatus();
+      await refreshEngine();
     } catch (e) {
       console.error(`[Sottora] get_settings ERR: ${e}`);
     }
@@ -976,7 +1080,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
       await invoke('update_settings', next);
 
-      if (newModel !== previous.model || newDevice !== previous.device) {
+      // A stopped server picks up the saved model/device the next time it is loaded,
+      // so there is nothing to hot-swap in cloud mode or while the model is unloaded.
+      await fetchEngineStatus();
+      const canHotSwap = engineStatus.engine === 'local' && engineStatus.local_loaded;
+
+      if (canHotSwap && (newModel !== previous.model || newDevice !== previous.device)) {
         btnSaveSettings.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Загрузка в память...';
         try {
           await invoke('load_model', { model: newModel, device: newDevice });
@@ -1101,8 +1210,85 @@ document.addEventListener('DOMContentLoaded', () => {
       syncDictToHidden();
       renderTags();
 
+      // Defaults mean the local engine; the Groq key itself is left in Credential Manager.
+      if (engineStatus.engine !== 'local') {
+        try { engineStatus = await invoke('set_engine', { engine: 'local' }); } catch (err) { }
+        renderEngineUi();
+      }
+
       // Trigger save automatically
       saveSettings();
+    });
+  }
+
+  // --- Engine controls ---
+  if (settingEngine) {
+    settingEngine.addEventListener('change', async () => {
+      const wanted = settingEngine.value;
+      settingEngine.disabled = true;
+      try {
+        engineStatus = await invoke('set_engine', { engine: wanted });
+      } catch (err) {
+        console.error('[Sottora] set_engine:', err);
+      } finally {
+        settingEngine.disabled = false;
+      }
+      serverOnline = false;
+      renderEngineUi();
+      startBgPoll();
+      if (wanted === 'groq' && !engineStatus.has_groq_key && settingGroqKey) settingGroqKey.focus();
+    });
+  }
+
+  async function saveGroqKey() {
+    const key = settingGroqKey.value.trim();
+    if (!key) return;
+    try {
+      engineStatus = await invoke('set_groq_key', { key });
+      settingGroqKey.value = '';
+      settingGroqKey.blur();
+    } catch (err) {
+      console.error('[Sottora] set_groq_key:', err);
+      await window.__TAURI__.dialog.message(String(err), { title: 'Не удалось сохранить ключ', kind: 'error' });
+    }
+    renderEngineUi();
+    startBgPoll();
+  }
+
+  if (settingGroqKey) {
+    settingGroqKey.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveGroqKey(); }
+    });
+    settingGroqKey.addEventListener('change', saveGroqKey);
+  }
+
+  const linkGroqKeys = document.getElementById('linkGroqKeys');
+  if (linkGroqKeys) {
+    linkGroqKeys.addEventListener('click', (e) => {
+      e.preventDefault();
+      window.__TAURI__.opener.openUrl('https://console.groq.com/keys').catch(err => console.error(err));
+    });
+  }
+
+  if (btnToggleLoaded) {
+    btnToggleLoaded.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      btnToggleLoaded.disabled = true;
+      try {
+        if (engineStatus.local_loaded) {
+          await invoke('unload_local_model');
+        } else {
+          await invoke('load_local_model');
+        }
+      } catch (err) {
+        console.error('[Sottora] toggle model:', err);
+      } finally {
+        btnToggleLoaded.disabled = false;
+      }
+      serverOnline = false;
+      await refreshEngine();
+      startBgPoll();
     });
   }
 
@@ -1212,6 +1398,13 @@ document.addEventListener('DOMContentLoaded', () => {
     setStatus('loading', 'Перезапуск сервера...');
     // The server was just killed and respawned — resume polling until it answers again
     markServerOffline();
+  });
+
+  // Fired by the backend whenever the engine or the loaded state changes (tray item included)
+  listen('engine-changed', async () => {
+    serverOnline = false;
+    await refreshEngine();
+    startBgPoll();
   });
 
   listen('open-settings', async () => {

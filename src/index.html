@@ -93,6 +93,24 @@
           </div>
 
           <div class="setting-row">
+            <label class="setting-label" title="Локальная модель работает офлайн; Groq API — бесплатное облако, не занимает видеопамять">Движок</label>
+            <select class="setting-select" id="settingEngine">
+              <option value="local">Локальная модель</option>
+              <option value="groq">Groq API (облако)</option>
+            </select>
+          </div>
+
+          <div class="setting-row groq-only">
+            <label class="setting-label" title="Хранится в Диспетчере учётных данных Windows, не в файле настроек">API-ключ</label>
+            <input class="setting-input" id="settingGroqKey" type="password" placeholder="gsk_…  + Enter"
+              autocomplete="off" spellcheck="false" />
+          </div>
+
+          <div class="groq-only groq-hint" id="groqHint">
+            Аудио отправляется в Groq. Ключ: <a href="#" id="linkGroqKeys">console.groq.com/keys</a>
+          </div>
+
+          <div class="setting-row">
             <label class="setting-label">Хоткей</label>
             <div style="width: 170px;">
               <button class="hotkey-recorder" id="settingHotkey" title="Нажмите, чтобы записать комбинацию клавиш" style="width: 100%;">
@@ -123,7 +141,7 @@
             </div>
           </div>
 
-          <div class="setting-row">
+          <div class="setting-row local-only">
             <label class="setting-label">Модель</label>
             <div style="display: flex; width: 170px; justify-content: flex-end;">
                 <select class="setting-select" id="settingModel" style="flex: 1; width: auto; font-size: 12px; text-align: left;">
@@ -136,7 +154,7 @@
             </div>
           </div>
 
-          <div class="setting-row model-download-row hidden" id="modelDownloadRow">
+          <div class="setting-row model-download-row local-only hidden" id="modelDownloadRow">
             <span class="setting-label">Статус модели</span>
             <div class="model-status-wrapper">
               <span class="model-status-text not-installed" id="modelStatusText">Не установлена</span>
@@ -145,7 +163,15 @@
             </div>
           </div>
 
-          <div class="progress-bar-container hidden" id="modelProgressContainer">
+          <div class="setting-row local-only" id="memoryRow">
+            <span class="setting-label" title="Выгрузка останавливает процесс распознавания целиком: освобождается вся видеопамять и ОЗУ">В памяти</span>
+            <div class="model-status-wrapper">
+              <span class="model-status-text" id="memStatusText">…</span>
+              <button class="btn-delete-model" id="btnToggleLoaded">Выгрузить</button>
+            </div>
+          </div>
+
+          <div class="progress-bar-container local-only hidden" id="modelProgressContainer">
             <div class="progress-bar-fill" id="modelProgressFill"></div>
             <span class="progress-bar-text" id="modelProgressText">0%</span>
           </div>
@@ -217,7 +243,7 @@
             Система
           </div>
 
-          <div class="setting-row">
+          <div class="setting-row local-only">
             <label class="setting-label">CUDA ускорение</label>
             <div style="width: 170px; display: flex; justify-content: flex-end;">
               <label class="toggle-switch">

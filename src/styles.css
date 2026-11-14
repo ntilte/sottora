@@ -934,3 +934,25 @@ body {
   color: rgba(255, 255, 255, 0.3);
   cursor: not-allowed;
 }
+
+/* Engine switch: hide whatever does not apply to the active engine */
+#settingsView.engine-groq .local-only,
+#settingsView:not(.engine-groq) .groq-only {
+  display: none !important;
+}
+
+.groq-hint {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+  text-align: right;
+  margin: -4px 0 6px;
+}
+
+.groq-hint a {
+  color: #50ffc8;
+  text-decoration: none;
+}
+
+.groq-hint a:hover {
+  text-decoration: underline;
+}
