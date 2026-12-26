@@ -23,7 +23,7 @@ pub struct RecordedAudio {
 }
 
 enum Cmd {
-    Start(tauri::AppHandle, Sender<Result<(), String>>),
+    Start(tauri::AppHandle, Option<String>, Sender<Result<(), String>>),
     Stop(Sender<Result<RecordedAudio, String>>),
     Abort(Sender<Result<(), String>>),
 }
@@ -83,13 +83,21 @@ impl AudioRecorder {
             .map_err(|_| "Аудиопоток не отвечает".to_string())
     }
 
-    pub fn start(&mut self, app: tauri::AppHandle) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        app: tauri::AppHandle,
+        preferred_device: Option<String>,
+    ) -> Result<(), String> {
         let (reply_tx, reply_rx) = channel();
-        if self.tx.send(Cmd::Start(app.clone(), reply_tx)).is_err() {
+        if self
+            .tx
+            .send(Cmd::Start(app.clone(), preferred_device.clone(), reply_tx))
+            .is_err()
+        {
             self.tx = spawn_audio_thread();
             let (retry_tx, retry_rx) = channel();
             self.tx
-                .send(Cmd::Start(app, retry_tx))
+                .send(Cmd::Start(app, preferred_device, retry_tx))
                 .map_err(|_| "Аудиопоток не запущен".to_string())?;
             return retry_rx
                 .recv()
@@ -141,11 +149,11 @@ fn audio_thread(rx: Receiver<Cmd>) {
 
     while let Ok(cmd) = rx.recv() {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd {
-            Cmd::Start(app, reply) => {
+            Cmd::Start(app, preferred_device, reply) => {
                 if let Some(prev) = active.take() {
                     prev.abort();
                 }
-                match open_stream(app) {
+                match open_stream(app, preferred_device.as_deref()) {
                     Ok(capture) => {
                         if let Err(e) = capture._stream.play() {
                             capture.abort();
@@ -329,11 +337,56 @@ where
         .map_err(|e| map_audio_error(&e.to_string()))
 }
 
-fn open_stream(app: tauri::AppHandle) -> Result<ActiveCapture, String> {
+/// Deduplicate and trim audio input device names while preserving host enumeration order.
+pub fn deduplicate_device_names<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for raw in names {
+        let name = raw.as_ref().trim();
+        if !name.is_empty() && !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Enumerate available WASAPI audio input devices (deduplicated).
+pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
-    let device = host.default_input_device().ok_or_else(|| {
-        "Микрофон не найден. Проверьте подключение устройства записи.".to_string()
-    })?;
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    deduplicate_device_names(devices.filter_map(|d| d.name().ok()))
+}
+
+fn select_input_device(host: &cpal::Host, preferred: Option<&str>) -> Result<cpal::Device, String> {
+    if let Some(wanted) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if dev.name().map(|n| n.trim() == wanted).unwrap_or(false) {
+                    return Ok(dev);
+                }
+            }
+        }
+        eprintln!(
+            "[Sottora] Preferred microphone '{}' not found; falling back to Windows default",
+            wanted
+        );
+    }
+
+    host.default_input_device()
+        .ok_or_else(|| "Микрофон не найден. Проверьте подключение устройства записи.".to_string())
+}
+
+fn open_stream(
+    app: tauri::AppHandle,
+    preferred_device: Option<&str>,
+) -> Result<ActiveCapture, String> {
+    let host = cpal::default_host();
+    let device = select_input_device(&host, preferred_device)?;
 
     let default_config = device
         .default_input_config()
@@ -447,5 +500,24 @@ mod tests {
         let mut rec = AudioRecorder::default();
         assert!(rec.abort().is_ok());
         assert!(rec.stop().is_err());
+    }
+
+    #[test]
+    fn deduplicates_and_trims_input_device_names() {
+        let names = deduplicate_device_names([
+            "  HyperX QuadCast S  ",
+            "",
+            "   ",
+            "HyperX QuadCast S",
+            "Headset (WH-1000XM5 Hands-Free)",
+            "Headset (WH-1000XM5 Hands-Free) ",
+        ]);
+        assert_eq!(
+            names,
+            vec![
+                "HyperX QuadCast S".to_string(),
+                "Headset (WH-1000XM5 Hands-Free)".to_string()
+            ]
+        );
     }
 }

@@ -28,6 +28,7 @@ import {
   refreshEngine,
   updateModelOptionsLabels,
   checkSelectedModelStatus,
+  refreshInputDevices,
 } from './js/settings.js';
 import {
   initRecording,
@@ -46,6 +47,7 @@ document.addEventListener('DOMContentLoaded', () => {
     onSettingsOpen: () => {
       updateModelOptionsLabels().catch((e) => console.error(e));
       checkSelectedModelStatus().catch((e) => console.error(e));
+      refreshInputDevices().catch((e) => console.error(e));
       startBgPoll();
     },
     onSettingsClose: () => {

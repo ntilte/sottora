@@ -29,13 +29,30 @@ fn get_server_error(state: tauri::State<'_, AppState>) -> Option<String> {
 }
 
 #[tauri::command]
+async fn list_input_devices() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(audio::list_input_devices)
+        .await
+        .map_err(|e| format!("Ошибка получения списка микрофонов: {}", e))
+}
+
+#[tauri::command]
 async fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
     // Open the microphone FIRST so a failed capture never leaves global Escape hijacked.
+    let preferred_device = {
+        let name = lock_or_recover(&app.state::<AppState>().settings)
+            .input_device
+            .clone();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    };
     let app_for_mic = app.clone();
     tokio::task::spawn_blocking(move || {
         let state = app_for_mic.state::<AppState>();
         let mut recorder = lock_or_recover(&state.recorder);
-        recorder.start(app_for_mic.clone())
+        recorder.start(app_for_mic.clone(), preferred_device)
     })
     .await
     .map_err(|e| format!("Ошибка запуска записи: {}", e))??;
@@ -296,6 +313,7 @@ fn update_settings(
     translate_prompt: Option<String>,
     translate_to_english: Option<bool>,
     groq_model: Option<String>,
+    input_device: Option<String>,
 ) -> Result<(), String> {
     // Validate every incoming field before mutating any state or unregistering shortcuts.
     if let Some(p) = port {
@@ -389,6 +407,9 @@ fn update_settings(
         }
         if let Some(gm) = groq_model {
             s.groq_model = gm;
+        }
+        if let Some(dev) = input_device {
+            s.input_device = dev.trim().to_string();
         }
         s.clone()
     };
@@ -518,6 +539,7 @@ pub fn run() {
             start_recording,
             stop_recording,
             abort_recording,
+            list_input_devices,
             copy_to_clipboard,
             type_text,
             check_server,

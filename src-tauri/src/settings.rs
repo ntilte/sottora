@@ -28,6 +28,8 @@ pub struct Settings {
     pub engine: String,
     /// Groq model for transcription (translation always uses `whisper-large-v3`).
     pub groq_model: String,
+    /// Preferred audio input device name; empty string means Windows system default.
+    pub input_device: String,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             translate_to_english: false,
             engine: "local".to_string(),
             groq_model: groq::DEFAULT_MODEL.to_string(),
+            input_device: String::new(),
         }
     }
 }
@@ -84,6 +87,7 @@ pub fn normalize(mut s: Settings) -> Settings {
     if trimmed_hk.is_empty() || trimmed_hk.eq_ignore_ascii_case("escape") {
         s.hotkey = DEFAULT_HOTKEY.to_string();
     }
+    s.input_device = s.input_device.trim().to_string();
     s
 }
 
@@ -218,6 +222,7 @@ mod tests {
             translate_to_english: true,
             engine: "groq".to_string(),
             groq_model: "whisper-large-v3".to_string(),
+            input_device: "HyperX QuadCast S".to_string(),
         };
 
         save_to_path(&path, &s).unwrap();

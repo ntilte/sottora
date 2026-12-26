@@ -506,6 +506,14 @@ body {
   padding: 6px 8px;
 }
 
+.setting-device-select {
+  font-size: 12px;
+  padding: 6px 8px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 .setting-select:hover,
 .setting-input:hover {
   background: rgba(255, 255, 255, 0.1);

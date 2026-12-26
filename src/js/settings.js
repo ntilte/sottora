@@ -28,6 +28,7 @@ let settingEngine = null;
 let settingGroqKey = null;
 let btnClearGroqKey = null;
 let settingGroqModel = null;
+let settingInputDevice = null;
 let settingLang = null;
 let settingTranslate = null;
 let settingModel = null;
@@ -241,6 +242,36 @@ export async function updateModelOptionsLabels() {
   }
 }
 
+export async function refreshInputDevices(preferredName) {
+  if (!settingInputDevice) return;
+  const selected = preferredName !== undefined ? preferredName : settingInputDevice.value;
+  const devices = await api.listInputDevices();
+
+  settingInputDevice.textContent = '';
+
+  const defaultOpt = document.createElement('option');
+  defaultOpt.value = '';
+  defaultOpt.textContent = 'По умолчанию (Windows)';
+  settingInputDevice.appendChild(defaultOpt);
+
+  for (const name of devices) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    settingInputDevice.appendChild(opt);
+  }
+
+  if (selected && !devices.includes(selected)) {
+    const offlineOpt = document.createElement('option');
+    offlineOpt.value = selected;
+    offlineOpt.textContent = `${selected} (отключён)`;
+    settingInputDevice.appendChild(offlineOpt);
+  }
+
+  settingInputDevice.value = selected || '';
+  settingInputDevice.title = selected || 'По умолчанию (Windows)';
+}
+
 export function collectSettings() {
   const { prompt, translatePrompt } = getDictionaryStrings();
   return {
@@ -257,6 +288,7 @@ export function collectSettings() {
     translatePrompt,
     translateToEnglish: field('settingTranslate', 'checked', false),
     groqModel: settingGroqModel ? settingGroqModel.value : DEFAULT_GROQ_MODEL,
+    inputDevice: settingInputDevice ? settingInputDevice.value : '',
   };
 }
 
@@ -274,6 +306,7 @@ export async function autoSaveToggles() {
       translatePrompt: next.translatePrompt,
       translateToEnglish: next.translateToEnglish,
       groqModel: next.groqModel,
+      inputDevice: next.inputDevice,
     });
   } catch (e) {
     console.error('[Sottora] autoSaveToggles:', e);
@@ -305,6 +338,7 @@ export async function loadSettings() {
     setChecked('settingAutostart', s.autostart);
     setChecked('settingTranslate', s.translate_to_english);
     if (settingGroqModel && s.groq_model) settingGroqModel.value = s.groq_model;
+    await refreshInputDevices(s.input_device || '');
 
     setDictionaries(s.prompt, s.translate_prompt);
     updateTurboTranslateHint();
@@ -605,6 +639,7 @@ export async function resetSettings() {
     if (settingLang) settingLang.value = 'ru';
     if (settingModel) settingModel.value = 'medium';
     if (settingGroqModel) settingGroqModel.value = DEFAULT_GROQ_MODEL;
+    await refreshInputDevices('');
     setChecked('settingDevice', false);
     setChecked('settingAutoType', true);
     setChecked('settingAutoEnter', false);
@@ -662,6 +697,7 @@ export function initSettings({ onHotkeyChanged } = {}) {
   settingGroqKey = document.getElementById('settingGroqKey');
   btnClearGroqKey = document.getElementById('btnClearGroqKey');
   settingGroqModel = document.getElementById('settingGroqModel');
+  settingInputDevice = document.getElementById('settingInputDevice');
   settingLang = document.getElementById('settingLang');
   settingTranslate = document.getElementById('settingTranslate');
   settingModel = document.getElementById('settingModel');
@@ -711,6 +747,13 @@ export function initSettings({ onHotkeyChanged } = {}) {
     const el = document.getElementById(id);
     if (el) el.addEventListener('change', autoSaveToggles);
   });
+
+  if (settingInputDevice) {
+    settingInputDevice.addEventListener('change', () => {
+      settingInputDevice.title = settingInputDevice.value || 'По умолчанию (Windows)';
+      autoSaveToggles();
+    });
+  }
 
   if (settingLang) {
     settingLang.addEventListener('change', () => {

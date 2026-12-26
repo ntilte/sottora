@@ -80,3 +80,12 @@ export async function getLoadProgress() {
     return null;
   }
 }
+
+export async function listInputDevices() {
+  try {
+    const devices = await invoke('list_input_devices');
+    return Array.isArray(devices) ? devices : [];
+  } catch {
+    return [];
+  }
+}
