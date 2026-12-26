@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru" style="background: transparent !important; background-color: transparent !important;">
+<html lang="ru">
 
 <head>
   <meta charset="UTF-8" />
@@ -8,10 +8,10 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 
-<body style="background: transparent !important; background-color: transparent !important;">
+<body>
 
   <!-- Main Glass Container -->
-  <div class="liquid-glass app-container" id="panel">
+  <div class="app-container" id="panel">
     <!-- Drag region for frameless window covering the top area -->
     <div class="drag-region" data-tauri-drag-region></div>
 
@@ -19,7 +19,7 @@
 
     <!-- Absolute Controls -->
     <div class="window-controls" data-tauri-drag-region="false">
-      <button class="btn-icon" id="btnSettings" title="Настройки" data-tauri-drag-region="false">
+      <button type="button" class="btn-icon" id="btnSettings" title="Настройки" data-tauri-drag-region="false">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
           stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3" />
@@ -27,7 +27,7 @@
             d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
         </svg>
       </button>
-      <button class="btn-icon" id="btnClose" title="Закрыть" data-tauri-drag-region="false">
+      <button type="button" class="btn-icon" id="btnClose" title="Закрыть" data-tauri-drag-region="false">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
           stroke-linecap="round" stroke-linejoin="round">
           <line x1="18" y1="6" x2="6" y2="18" />
@@ -36,26 +36,23 @@
       </button>
     </div>
 
-    <!-- MAIN HORIZONTAL VIEW (120px height) -->
-    <div id="mainView" class="view-main">
+    <!-- Main Horizontal Pill View (48px inner height) -->
+    <div class="view-main">
       <!-- State: IDLE -->
       <div class="state-view" id="stateIdle">
-        <button class="hotkey-badge" id="btnRecordManual" data-tauri-drag-region="false">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-            stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;">
+        <button type="button" class="hotkey-badge" id="btnRecordManual" data-tauri-drag-region="false">
+          <svg class="hotkey-badge-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
             <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
             <line x1="12" x2="12" y1="19" y2="22" />
           </svg>
-          Нажмите Hotkey для записи
+          <span class="hotkey-badge-text" id="btnRecordManualText">Нажмите Ctrl+Shift+Space для записи</span>
         </button>
       </div>
 
-      <!-- State: RECORDING -->
-      <div class="state-view hidden" id="stateRecording" style="pointer-events: none;">
-        <div class="waveform" id="waveform">
-        </div>
-      </div>
+      <!-- State: RECORDING (waveform renders on bgCanvas) -->
+      <div class="state-view state-recording hidden" id="stateRecording"></div>
 
       <!-- State: TRANSCRIBING -->
       <div class="state-view hidden" id="stateTranscribing">
@@ -82,18 +79,23 @@
       </div>
     </div>
 
-    <!-- SETTINGS VIEW (Expanding downwards) -->
+    <!-- Settings View (Expands vertically) -->
     <div id="settingsView" class="view-settings hidden">
       <div class="settings-panel">
-        <!-- ═══════════ SECTION 1: Recognition ═══════════ -->
+        <!-- SECTION 1: Recognition -->
         <div class="settings-section">
-          <div class="section-header" style="justify-content: center;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          <div class="section-header">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" x2="12" y1="19" y2="22" />
+            </svg>
             Распознавание
           </div>
 
           <div class="setting-row">
-            <label class="setting-label" title="Локальная модель работает офлайн; Groq API — бесплатное облако, не занимает видеопамять">Движок</label>
+            <label class="setting-label"
+              title="Локальная модель работает офлайн; Groq API — бесплатное облако, не занимает видеопамять">Движок</label>
             <select class="setting-select" id="settingEngine">
               <option value="local">Локальная модель</option>
               <option value="groq">Groq API (облако)</option>
@@ -101,27 +103,34 @@
           </div>
 
           <div class="setting-row groq-only">
-            <label class="setting-label" title="Хранится в Диспетчере учётных данных Windows, не в файле настроек">API-ключ</label>
-            <input class="setting-input" id="settingGroqKey" type="password" placeholder="gsk_…  + Enter"
-              autocomplete="off" spellcheck="false" />
+            <label class="setting-label"
+              title="Хранится в Диспетчере учётных данных Windows, не в файле настроек">API-ключ</label>
+            <div class="groq-key-wrap">
+              <input class="setting-input groq-key-input" id="settingGroqKey" type="password"
+                placeholder="gsk_…  + Enter" autocomplete="off" spellcheck="false" />
+              <button type="button" class="btn-clear-key hidden" id="btnClearGroqKey"
+                title="Удалить сохранённый API-ключ">×</button>
+            </div>
           </div>
 
           <div class="setting-row groq-only">
-            <label class="setting-label" title="Turbo быстрее и экономнее расходует бесплатный лимит; V3 точнее. Перевод на английский всегда идёт через V3.">Модель</label>
+            <label class="setting-label"
+              title="Turbo быстрее и экономнее расходует бесплатный лимит; V3 точнее. Перевод на английский всегда идёт через V3.">Модель</label>
             <select class="setting-select" id="settingGroqModel">
               <option value="whisper-large-v3-turbo">V3 Turbo — быстрее</option>
               <option value="whisper-large-v3">V3 — точнее</option>
             </select>
           </div>
 
-          <div class="groq-only groq-hint" id="groqHint">
+          <div class="groq-only groq-hint">
             Аудио отправляется в Groq. Ключ: <a href="#" id="linkGroqKeys">console.groq.com/keys</a>
           </div>
 
           <div class="setting-row">
             <label class="setting-label">Хоткей</label>
-            <div style="width: 170px;">
-              <button class="hotkey-recorder" id="settingHotkey" title="Нажмите, чтобы записать комбинацию клавиш" style="width: 100%;">
+            <div class="setting-control">
+              <button type="button" class="hotkey-recorder" id="settingHotkey"
+                title="Нажмите, чтобы записать комбинацию клавиш">
                 <span class="hotkey-value">Ctrl+Shift+Space</span>
                 <span class="hotkey-hint">Нажмите...</span>
               </button>
@@ -140,8 +149,9 @@
           </div>
 
           <div class="setting-row">
-            <label class="setting-label" title="Переводит распознанную речь сразу на английский язык">Перевод (на англ.)</label>
-            <div style="width: 170px; display: flex; justify-content: flex-end;">
+            <label class="setting-label" title="Переводит распознанную речь сразу на английский язык">Перевод (на
+              англ.)</label>
+            <div class="setting-toggle-wrap">
               <label class="toggle-switch">
                 <input type="checkbox" id="settingTranslate" />
                 <span class="toggle-slider"></span>
@@ -151,31 +161,39 @@
 
           <div class="setting-row local-only">
             <label class="setting-label">Модель</label>
-            <div style="display: flex; width: 170px; justify-content: flex-end;">
-                <select class="setting-select" id="settingModel" style="flex: 1; width: auto; font-size: 12px; text-align: left;">
-                  <option value="tiny">Tiny (~75мб)</option>
-                  <option value="small">Small (~250мб)</option>
-                  <option value="medium" selected>Medium (~750мб)</option>
-                  <option value="large-v3">Large V3 (~1.5гб)</option>
-                  <option value="large-v3-turbo">Large V3 Tur (~1.5гб)</option>
-                </select>
+            <div class="setting-control">
+              <select class="setting-select setting-model-select" id="settingModel">
+                <option value="tiny" data-label="Tiny (~75 МБ)">Tiny (~75 МБ)</option>
+                <option value="small" data-label="Small (~485 МБ)">Small (~485 МБ)</option>
+                <option value="medium" data-label="Medium (~1.5 ГБ)" selected>Medium (~1.5 ГБ)</option>
+                <option value="large-v3" data-label="Large V3 (~3.1 ГБ)">Large V3 (~3.1 ГБ)</option>
+                <option value="large-v3-turbo" data-label="Large V3 Turbo (~1.6 ГБ)">Large V3 Turbo (~1.6 ГБ)</option>
+              </select>
             </div>
           </div>
 
-          <div class="setting-row model-download-row local-only hidden" id="modelDownloadRow">
+          <div class="local-only turbo-translate-hint hidden" id="turboTranslateHint">
+            Turbo не поддерживает перевод — выберите Medium или Large V3
+          </div>
+
+          <div class="setting-row local-only hidden" id="modelDownloadRow">
             <span class="setting-label">Статус модели</span>
             <div class="model-status-wrapper">
               <span class="model-status-text not-installed" id="modelStatusText">Не установлена</span>
-              <button class="btn-download-model" id="btnDownloadModel" title="Скачать и установить модель">Установить</button>
-              <button class="btn-delete-model hidden" id="btnDeleteModel" title="Удалить модель с диска безвозвратно">Удалить</button>
+              <button type="button" class="btn-download-model" id="btnDownloadModel"
+                title="Скачать и установить модель">Установить</button>
+              <button type="button" class="btn-delete-model hidden" id="btnDeleteModel"
+                title="Удалить модель с диска безвозвратно">Удалить</button>
             </div>
           </div>
 
-          <div class="setting-row local-only" id="memoryRow">
-            <span class="setting-label" title="Выгрузка останавливает процесс распознавания целиком: освобождается вся видеопамять и ОЗУ">В памяти</span>
+          <div class="setting-row local-only">
+            <span class="setting-label"
+              title="Выгрузка останавливает процесс распознавания целиком: освобождается вся видеопамять и ОЗУ">В
+              памяти</span>
             <div class="model-status-wrapper">
               <span class="model-status-text" id="memStatusText">…</span>
-              <button class="btn-delete-model" id="btnToggleLoaded">Выгрузить</button>
+              <button type="button" class="btn-delete-model" id="btnToggleLoaded">Выгрузить</button>
             </div>
           </div>
 
@@ -185,16 +203,19 @@
           </div>
         </div>
 
-        <!-- ═══════════ SECTION 2: Actions ═══════════ -->
+        <!-- SECTION 2: Actions -->
         <div class="settings-section">
-          <div class="section-header" style="justify-content: center;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="20" height="16" x="2" y="4" rx="2" ry="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10"/></svg>
+          <div class="section-header">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect width="20" height="16" x="2" y="4" rx="2" ry="2" />
+              <path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10" />
+            </svg>
             Действия
           </div>
 
           <div class="setting-row">
             <label class="setting-label" title="Эмулирует клавиатуру и печатает распознанный текст">Авто-печать</label>
-            <div style="width: 170px; display: flex; justify-content: flex-end;">
+            <div class="setting-toggle-wrap">
               <label class="toggle-switch">
                 <input type="checkbox" id="settingAutoType" checked />
                 <span class="toggle-slider"></span>
@@ -204,7 +225,7 @@
 
           <div class="setting-row">
             <label class="setting-label" title="Нажимает Enter после печати текста">Авто-Enter</label>
-            <div style="width: 170px; display: flex; justify-content: flex-end;">
+            <div class="setting-toggle-wrap">
               <label class="toggle-switch">
                 <input type="checkbox" id="settingAutoEnter" />
                 <span class="toggle-slider"></span>
@@ -213,8 +234,9 @@
           </div>
 
           <div class="setting-row">
-            <label class="setting-label" title="Копирует распознанный текст в буфер обмена">Авто-копирование</label>
-            <div style="width: 170px; display: flex; justify-content: flex-end;">
+            <label class="setting-label"
+              title="Копирует распознанный текст в буфер обмена">Авто-копирование</label>
+            <div class="setting-toggle-wrap">
               <label class="toggle-switch">
                 <input type="checkbox" id="settingAutoCopy" />
                 <span class="toggle-slider"></span>
@@ -223,37 +245,37 @@
           </div>
         </div>
 
-        <!-- ═══════════ SECTION 3: Dictionary ═══════════ -->
+        <!-- SECTION 3: Dictionary -->
         <div class="settings-section">
-          <div class="section-header" style="justify-content: center; position: relative;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+          <div class="section-header">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+            </svg>
             <span id="dictHeaderTitle">Словарь (RU)</span>
-            <span class="dict-counter" id="dictCounter" style="position: absolute; right: 0;"></span>
+            <span class="dict-counter" id="dictCounter"></span>
           </div>
 
-          <input class="setting-input dict-input" id="dictInput" type="text" placeholder="Введите слово и нажмите Enter"
-            autocomplete="off" spellcheck="false" />
+          <input class="setting-input dict-input" id="dictInput" type="text"
+            placeholder="Введите слово и нажмите Enter" autocomplete="off" spellcheck="false" />
 
-          <div class="dict-tags-container" id="dictTagsContainer">
-            <!-- Tags will be injected by JS -->
-          </div>
+          <div class="dict-tags-container" id="dictTagsContainer"></div>
           <div class="dict-filter-hint hidden" id="dictFilterHint"></div>
         </div>
 
-        <!-- Hidden field to store comma-separated words for save/load compatibility -->
-        <input type="hidden" id="settingPrompt" />
-        <input type="hidden" id="settingTranslatePrompt" />
-
-        <!-- ═══════════ SECTION 4: System ═══════════ -->
+        <!-- SECTION 4: System -->
         <div class="settings-section">
-          <div class="section-header" style="justify-content: center;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          <div class="section-header">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path
+                d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
             Система
           </div>
 
           <div class="setting-row local-only">
             <label class="setting-label">CUDA ускорение</label>
-            <div style="width: 170px; display: flex; justify-content: flex-end;">
+            <div class="setting-toggle-wrap">
               <label class="toggle-switch">
                 <input type="checkbox" id="settingDevice" />
                 <span class="toggle-slider"></span>
@@ -263,36 +285,52 @@
 
           <div class="setting-row">
             <label class="setting-label">Запуск с Windows</label>
-            <div style="width: 170px; display: flex; justify-content: flex-end;">
+            <div class="setting-toggle-wrap">
               <label class="toggle-switch">
                 <input type="checkbox" id="settingAutostart" />
                 <span class="toggle-slider"></span>
               </label>
             </div>
           </div>
-
         </div>
 
-        <button class="btn-save" id="btnSaveSettings" style="margin-bottom: 8px;">Сохранить</button>
-        
-        <div style="display: flex; justify-content: center; margin-top: 8px; margin-bottom: 4px;">
-          <button id="btnResetSettings" class="btn-reset-settings">
-            Очистить кэш и настройки
+        <button type="button" class="btn-save" id="btnSaveSettings">
+          <svg class="btn-save-icon spin-anim hidden" id="saveIconLoading" width="14" height="14" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+          </svg>
+          <svg class="btn-save-icon hidden" id="saveIconOk" width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+          <svg class="btn-save-icon hidden" id="saveIconErr" width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="15" y1="9" x2="9" y2="15" />
+            <line x1="9" y1="9" x2="15" y2="15" />
+          </svg>
+          <span id="btnSaveSettingsText">Сохранить</span>
+        </button>
+
+        <div class="reset-row">
+          <button type="button" id="btnResetSettings" class="btn-reset-settings">
+            Сбросить настройки
           </button>
         </div>
 
-        <div class="server-status" id="serverStatus" style="display: flex; align-items: center; justify-content: center; font-size: 11.5px; color: rgba(255,255,255,0.45); margin-bottom: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.05); width: calc(100% - 32px); margin-left: auto; margin-right: auto;">
-          <span class="status-dot loading" style="margin-right: 6px;"></span> Запуск...
+        <div class="server-status" id="serverStatus">
+          <span class="status-dot loading" id="serverStatusDot"></span>
+          <span id="serverStatusText">Запуск...</span>
         </div>
 
         <!-- Status bar -->
-        <div class="settings-statusbar" id="settingsStatusbar">Medium • CPU • v0.1.0</div>
+        <div class="settings-statusbar" id="settingsStatusbar">Medium • CPU</div>
       </div>
     </div>
 
   </div>
 
-  <script src="main.js"></script>
+  <script type="module" src="main.js"></script>
 </body>
 
 </html>

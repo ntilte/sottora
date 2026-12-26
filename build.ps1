@@ -5,24 +5,23 @@
 .DESCRIPTION
     Two release variants are produced from the same source:
 
-      cpu   — runs anywhere, ~10x smaller. This is the one to send to people.
+      cpu   — runs anywhere, ~10x smaller. Recommended for general distribution.
       cuda  — adds the NVIDIA cuBLAS/cuDNN runtime (~1.5 GB) for GPU acceleration.
 
-    The Python server is always frozen inside a dedicated virtualenv. Building it against a
-    shared global site-packages is what previously produced a 2.2 GB bundle containing torch,
-    openai, scipy and yt-dlp — none of which server.py imports.
+    The Python server is always frozen inside a dedicated virtualenv so PyInstaller
+    only bundles the pinned dependencies for the requested variant.
 
 .PARAMETER Variant
     cpu (default) or cuda.
 
 .PARAMETER SkipServer
-    Reuse the existing dist/server instead of rebuilding it. Useful when only Rust or the
-    frontend changed, since freezing the server takes several minutes.
+    Reuse the existing dist/server instead of rebuilding it. Verified against
+    dist/server/.variant so a CUDA bundle is never accidentally packaged as CPU.
 
 .EXAMPLE
     .\build.ps1
     .\build.ps1 -Variant cuda
-    .\build.ps1 -SkipServer
+    .\build.ps1 -Variant cuda -SkipServer
 #>
 [CmdletBinding()]
 param(
@@ -38,6 +37,8 @@ Set-Location $PSScriptRoot
 $VenvDir = ".venv-$Variant"
 $VenvPy = Join-Path $VenvDir 'Scripts\python.exe'
 $Requirements = if ($Variant -eq 'cuda') { 'requirements-cuda.txt' } else { 'requirements.txt' }
+$BuildRequirements = 'requirements-build.txt'
+$VariantMarker = 'dist\server\.variant'
 
 function Write-Step($text) {
     Write-Host ''
@@ -48,8 +49,7 @@ function Invoke-Native {
     <#
         Windows PowerShell 5.1 wraps every stderr line from a native executable in an
         ErrorRecord, so with $ErrorActionPreference = 'Stop' the build aborts on the first
-        progress line PyInstaller or npm prints — even on a completely successful run.
-        Native tools report failure through their exit code, so that is what we check.
+        progress line PyInstaller or npm prints. Check $LASTEXITCODE instead.
     #>
     param(
         [Parameter(Mandatory)][scriptblock]$Command,
@@ -81,30 +81,46 @@ foreach ($tool in 'cargo', 'npm', 'py') {
         throw "$tool not found in PATH. Rust (rustup.rs), Node.js and Python 3.11 are all required."
     }
 }
-Write-Host "  cargo, npm, py: OK"
+Invoke-Native { py -3.11 --version } 'Python 3.11 check'
+Write-Host "  cargo, npm, Python 3.11: OK"
 
 # ---------------------------------------------------------------------------
 # 1. Freeze the transcription server
 # ---------------------------------------------------------------------------
 if ($SkipServer -and (Test-Path 'dist\server\server.exe')) {
-    Write-Step 'Reusing existing dist\server (-SkipServer)'
+    if (Test-Path $VariantMarker) {
+        $existingVariant = (Get-Content $VariantMarker -Raw).Trim()
+        if ($existingVariant -ne $Variant) {
+            throw "dist\server was built for '$existingVariant', not '$Variant'. Re-run without -SkipServer."
+        }
+    }
+    else {
+        Write-Warning "dist\server\.variant marker missing; cannot verify variant matches '$Variant'."
+    }
+    Write-Step "Reusing existing dist\server (-SkipServer, variant=$Variant)"
 }
 else {
     Write-Step "Preparing virtualenv $VenvDir"
     if (-not (Test-Path $VenvPy)) {
         Invoke-Native { py -3.11 -m venv $VenvDir } 'venv creation'
     }
-    Invoke-Native { & $VenvPy -m pip install --quiet --upgrade pip } 'pip upgrade'
-    Invoke-Native { & $VenvPy -m pip install --quiet -r $Requirements } "pip install -r $Requirements"
-    Write-Host "  dependencies installed from $Requirements"
+    Invoke-Native { & $VenvPy -m pip install --quiet -r $Requirements -r $BuildRequirements } "pip install ($Requirements)"
+    Write-Host "  dependencies installed from $Requirements + $BuildRequirements"
 
     Write-Step 'Freezing server with PyInstaller'
 
-    # A running instance keeps dist\server\_internal\*.pyd open, so wiping the folder fails
-    # with "Access to the path is denied" halfway through and leaves a half-deleted bundle.
-    $running = Get-Process -Name 'Sottora', 'sottora', 'server' -ErrorAction SilentlyContinue
+    # Only stop instances launched from inside this repository so unrelated server.exe
+    # processes elsewhere on the machine are never touched.
+    $repoPrefix = [System.IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
+    $running = Get-Process -Name 'Sottora', 'sottora', 'server' -ErrorAction SilentlyContinue |
+        Where-Object {
+            try {
+                $_.Path -and $_.Path.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+            catch { $false }
+        }
     if ($running) {
-        Write-Host "  stopping running instance ($(($running | Select-Object -Expand ProcessName -Unique) -join ', '))"
+        Write-Host "  stopping repo instance ($(($running | Select-Object -Expand ProcessName -Unique) -join ', '))"
         $running | Stop-Process -Force
         Start-Sleep -Seconds 3
     }
@@ -112,23 +128,49 @@ else {
     if (Test-Path 'dist\server') { Remove-Item 'dist\server' -Recurse -Force }
     Invoke-Native { & $VenvPy -m PyInstaller --noconfirm --distpath dist --workpath build server.spec } 'PyInstaller'
 
+    # ctranslate2 ships a thin cudnn64_9.dll stub inside _internal\ctranslate2\ even on CPU
+    # builds, causing version skew on CUDA builds and false positives on CPU builds.
+    $bundledCudnn = 'dist\server\_internal\ctranslate2\cudnn64_9.dll'
+    if (Test-Path $bundledCudnn) {
+        Remove-Item $bundledCudnn -Force
+    }
+
     if ($Variant -eq 'cuda') {
         Write-Step 'Adding CUDA runtime libraries'
-        $sitePackages = & $VenvPy -c "import site; print(site.getsitepackages()[1])"
+        $sitePackages = (& $VenvPy -c "import sysconfig; print(sysconfig.get_path('purelib'))").Trim()
         $copied = 0
         foreach ($lib in 'cublas', 'cudnn') {
             $src = Join-Path $sitePackages "nvidia\$lib\bin"
             if (Test-Path $src) {
-                Copy-Item "$src\*.dll" 'dist\server\_internal\' -Force
-                $copied += (Get-ChildItem "$src\*.dll").Count
+                $dlls = Get-ChildItem "$src\*.dll" | Where-Object { $_.Name -ne 'nvblas64_12.dll' }
+                foreach ($dll in $dlls) {
+                    Copy-Item $dll.FullName 'dist\server\_internal\' -Force
+                    $copied += 1
+                }
             }
         }
         if ($copied -eq 0) { throw 'No CUDA DLLs found — is requirements-cuda.txt installed?' }
-        Write-Host "  copied $copied CUDA DLLs"
+        Write-Host "  copied $copied CUDA DLLs (matching ctranslate2 cuDNN 9.10)"
     }
 
+    # Prune deeply nested third-party license subtrees inside *.dist-info\licenses to keep
+    # portable ZIP extraction safely under Windows MAX_PATH (260 chars).
+    Get-ChildItem 'dist\server\_internal' -Directory -Filter '*.dist-info' -ErrorAction SilentlyContinue | ForEach-Object {
+        $licDir = Join-Path $_.FullName 'licenses'
+        if (Test-Path $licDir) {
+            Get-ChildItem $licDir -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Sanity-check that MSVC C++ runtime was bundled for clean Windows machines
+    if (-not (Test-Path 'dist\server\_internal\msvcp140.dll')) {
+        Write-Warning 'msvcp140.dll was not bundled in dist\server\_internal — target PCs may need VC++ Redistributable.'
+    }
+
+    Set-Content -Path $VariantMarker -Value $Variant -NoNewline
+
     $serverSize = [math]::Round(((Get-ChildItem 'dist\server' -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB)
-    Write-Host "  dist\server: $serverSize MB"
+    Write-Host "  dist\server ($Variant): $serverSize MB"
 }
 
 # ---------------------------------------------------------------------------
@@ -149,8 +191,7 @@ $version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).ver
 $stem = "Sottora-$version-$Variant"
 $portableDir = "release\$stem-portable"
 
-# Clear only this variant's artifacts. Wiping the whole release folder would throw away the
-# other variant's installer whenever both are built one after the other.
+# Clear only this variant's artifacts so building cpu and cuda sequentially keeps both.
 Get-Item "release\$stem*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
 
