@@ -1,78 +1,158 @@
+//! Dedicated WASAPI audio capture thread.
+//!
+//! `cpal::Stream` is `!Send` on Windows (WASAPI COM thread affinity), so stream creation,
+//! ownership, and teardown stay permanently on a single worker thread.
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use hound::{WavSpec, WavWriter};
-use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::Emitter;
 
-/// Limit level meter emissions to at most ~30 times per second to optimize IPC.
+/// Limit level-meter IPC updates to ~30 Hz, emitted off the real-time audio callback thread.
 const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(33);
+/// Hard cap on buffered audio (10 minutes) to prevent OOM if recording is left running.
+const MAX_RECORDING_SECS: usize = 600;
 
-/// Commands for the dedicated audio thread.
-enum Cmd {
-    Start(tauri::AppHandle, Sender<Result<(), String>>),
-    Stop(Sender<Result<Vec<u8>, String>>),
+/// Raw mono f32 samples captured at the device's native sample rate (no WAV encoding here).
+#[derive(Debug, Clone)]
+pub struct RecordedAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
 }
 
-/// Handle to the dedicated audio capture thread.
-/// Stream ownership remains on the creating thread to ensure thread-safe WASAPI COM object access.
+enum Cmd {
+    Start(tauri::AppHandle, Sender<Result<(), String>>),
+    Stop(Sender<Result<RecordedAudio, String>>),
+    Abort(Sender<Result<(), String>>),
+}
+
+struct ActiveCapture {
+    // Held purely for its Drop side effect, which halts the WASAPI callback on this thread.
+    _stream: cpal::Stream,
+    buffer: Arc<Mutex<Vec<f32>>>,
+    sample_rate: u32,
+    emitter_stop: Arc<AtomicBool>,
+}
+
+impl ActiveCapture {
+    fn teardown(self) -> (Vec<f32>, u32) {
+        self.emitter_stop.store(true, Ordering::Release);
+        drop(self._stream);
+        let samples = self
+            .buffer
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        (samples, self.sample_rate)
+    }
+
+    fn abort(self) {
+        self.emitter_stop.store(true, Ordering::Release);
+        drop(self._stream);
+        drop(self.buffer);
+    }
+}
+
+/// Handle to the dedicated audio capture thread, with automatic respawn on thread exit.
 pub struct AudioRecorder {
     tx: Sender<Cmd>,
 }
 
+impl Default for AudioRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AudioRecorder {
     pub fn new() -> Self {
-        let (tx, rx) = channel::<Cmd>();
-        std::thread::spawn(move || audio_thread(rx));
-        Self { tx }
+        Self {
+            tx: spawn_audio_thread(),
+        }
+    }
+
+    fn send_with_respawn(&mut self, make_cmd: impl Fn() -> Cmd) -> Result<(), String> {
+        if self.tx.send(make_cmd()).is_ok() {
+            return Ok(());
+        }
+        self.tx = spawn_audio_thread();
+        self.tx
+            .send(make_cmd())
+            .map_err(|_| "Аудиопоток не отвечает".to_string())
     }
 
     pub fn start(&mut self, app: tauri::AppHandle) -> Result<(), String> {
         let (reply_tx, reply_rx) = channel();
-        self.tx
-            .send(Cmd::Start(app, reply_tx))
-            .map_err(|_| "Audio thread is not running".to_string())?;
+        if self.tx.send(Cmd::Start(app.clone(), reply_tx)).is_err() {
+            self.tx = spawn_audio_thread();
+            let (retry_tx, retry_rx) = channel();
+            self.tx
+                .send(Cmd::Start(app, retry_tx))
+                .map_err(|_| "Аудиопоток не запущен".to_string())?;
+            return retry_rx
+                .recv()
+                .map_err(|_| "Аудиопоток перестал отвечать".to_string())?;
+        }
         reply_rx
             .recv()
-            .map_err(|_| "Audio thread stopped responding".to_string())?
+            .map_err(|_| "Аудиопоток перестал отвечать".to_string())?
     }
 
-    pub fn stop(&mut self) -> Result<Vec<u8>, String> {
+    pub fn stop(&mut self) -> Result<RecordedAudio, String> {
         let (reply_tx, reply_rx) = channel();
-        self.tx
-            .send(Cmd::Stop(reply_tx))
-            .map_err(|_| "Audio thread is not running".to_string())?;
+        if self.tx.send(Cmd::Stop(reply_tx)).is_err() {
+            self.tx = spawn_audio_thread();
+            return Err("Запись не активна".to_string());
+        }
         reply_rx
             .recv()
-            .map_err(|_| "Audio thread stopped responding".to_string())?
+            .map_err(|_| "Аудиопоток перестал отвечать".to_string())?
+    }
+
+    /// Stop capture and drop recorded audio immediately with zero WAV encoding.
+    pub fn abort(&mut self) -> Result<(), String> {
+        let (reply_tx, reply_rx) = channel();
+        let reply_tx = Mutex::new(Some(reply_tx));
+        self.send_with_respawn(|| {
+            let tx = reply_tx
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| channel().0);
+            Cmd::Abort(tx)
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Аудиопоток перестал отвечать".to_string())?
     }
 }
 
-/// Owns the input stream on a dedicated thread for process lifespan because cpal::Stream is !Send.
+fn spawn_audio_thread() -> Sender<Cmd> {
+    let (tx, rx) = channel::<Cmd>();
+    std::thread::spawn(move || audio_thread(rx));
+    tx
+}
+
+/// Owns `cpal::Stream` (`!Send`) for the lifetime of each recording.
 fn audio_thread(rx: Receiver<Cmd>) {
-    let mut stream: Option<cpal::Stream> = None;
-    let mut buffer: Option<Arc<Mutex<Vec<f32>>>> = None;
-    let mut sample_rate: u32 = 16_000;
+    let mut active: Option<ActiveCapture> = None;
 
     while let Ok(cmd) = rx.recv() {
-        match cmd {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd {
             Cmd::Start(app, reply) => {
-                // Drop any previous stream first, on this same thread.
-                // `take()` rather than `= None` so the value is genuinely read — the stream is
-                // held purely for its Drop side effect, which the compiler cannot infer.
-                drop(stream.take());
-                drop(buffer.take());
-
+                if let Some(prev) = active.take() {
+                    prev.abort();
+                }
                 match open_stream(app) {
-                    Ok((new_stream, buf, rate)) => {
-                        if let Err(e) = new_stream.play() {
-                            let _ = reply.send(Err(format!("Failed to start stream: {}", e)));
-                            continue;
+                    Ok(capture) => {
+                        if let Err(e) = capture._stream.play() {
+                            capture.abort();
+                            let _ = reply.send(Err(map_audio_error(&e.to_string())));
+                            return;
                         }
-                        stream = Some(new_stream);
-                        buffer = Some(buf);
-                        sample_rate = rate;
+                        active = Some(capture);
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -80,115 +160,292 @@ fn audio_thread(rx: Receiver<Cmd>) {
                     }
                 }
             }
-
             Cmd::Stop(reply) => {
-                // Dropping the stream stops the capture callback
-                drop(stream.take());
-
-                // Move recorded samples out of the buffer using mem::take.
-                let taken = buffer
-                    .take()
-                    .and_then(|b| b.lock().ok().map(|mut g| std::mem::take(&mut *g)));
-
-                let result = match taken {
-                    Some(samples) if !samples.is_empty() => encode_wav(&samples, sample_rate),
-                    _ => Err("No audio recorded".to_string()),
+                let result = match active.take() {
+                    Some(capture) => {
+                        let (samples, sample_rate) = capture.teardown();
+                        if samples.is_empty() {
+                            Err("Аудио не записано".to_string())
+                        } else {
+                            Ok(RecordedAudio {
+                                samples,
+                                sample_rate,
+                            })
+                        }
+                    }
+                    None => Err("Аудио не записано".to_string()),
                 };
                 let _ = reply.send(result);
             }
+            Cmd::Abort(reply) => {
+                if let Some(capture) = active.take() {
+                    capture.abort();
+                }
+                let _ = reply.send(Ok(()));
+            }
+        }));
+
+        if outcome.is_err() {
+            eprintln!("[Sottora] Audio thread caught panic; resetting capture state");
+            if let Some(capture) = active.take() {
+                capture.abort();
+            }
         }
+    }
+
+    if let Some(capture) = active.take() {
+        capture.abort();
     }
 }
 
-fn open_stream(app: tauri::AppHandle) -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32), String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or("No input device found. Check your microphone.")?;
+/// Map low-level WASAPI / CPAL error text into a clear Russian user message.
+pub fn map_audio_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("0x80070005")
+        || lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("permission")
+    {
+        return "Нет доступа к микрофону. Разрешите доступ в Параметрах Windows → Конфиденциальность и защита → Микрофон.".to_string();
+    }
+    if lower.contains("device") && (lower.contains("invalidated") || lower.contains("disconnected"))
+    {
+        return "Микрофон был отключён во время записи.".to_string();
+    }
+    format!("Ошибка микрофона: {}", raw)
+}
 
-    let default_config = device
-        .default_input_config()
-        .map_err(|e| format!("No supported input config: {}", e))?;
+/// Downmix interleaved capture samples to mono f32, enforce the max-length cap, and publish RMS
+/// via lock-free atomics (never touching Tauri IPC on the real-time audio callback thread).
+fn process_chunk<T: cpal::Sample>(
+    data: &[T],
+    channels: usize,
+    max_samples: usize,
+    buffer: &Mutex<Vec<f32>>,
+    level_bits: &AtomicU32,
+    level_dirty: &AtomicBool,
+) where
+    f32: cpal::FromSample<T>,
+{
+    if channels == 0 || data.is_empty() {
+        return;
+    }
 
-    let config: cpal::StreamConfig = default_config.into();
-    let sample_rate = config.sample_rate.0;
-    let channels = config.channels as usize;
+    let mut sum_sq = 0.0f32;
+    let count;
 
-    let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let cb_buffer = Arc::clone(&buffer);
-    let mut last_emit = Instant::now() - LEVEL_EMIT_INTERVAL;
-
-    let stream = device
-        .build_input_stream(
-            &config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mut sum_sq = 0.0f32;
-                let count;
-
-                {
-                    let Ok(mut buf) = cb_buffer.lock() else {
-                        return;
-                    };
-                    if channels == 1 {
-                        buf.extend_from_slice(data);
-                        for &s in data {
-                            sum_sq += s * s;
-                        }
-                        count = data.len();
-                    } else {
-                        // Downmix to mono
-                        let mut n = 0usize;
-                        for chunk in data.chunks(channels) {
-                            let mono: f32 = chunk.iter().sum::<f32>() / channels as f32;
-                            buf.push(mono);
-                            sum_sq += mono * mono;
-                            n += 1;
-                        }
-                        count = n;
-                    }
-                } // release the lock before touching the event bus
-
-                if count > 0 && last_emit.elapsed() >= LEVEL_EMIT_INTERVAL {
-                    last_emit = Instant::now();
-                    let rms = (sum_sq / count as f32).sqrt();
-                    let _ = app.emit("audio-level", rms);
+    {
+        let Ok(mut buf) = buffer.lock() else {
+            return;
+        };
+        let remaining = max_samples.saturating_sub(buf.len());
+        if channels == 1 {
+            let take = data.len().min(remaining);
+            buf.reserve(take);
+            for &s in &data[..take] {
+                let v: f32 = s.to_sample();
+                buf.push(v);
+                sum_sq += v * v;
+            }
+            // Still update level meter even after max recording cap is reached.
+            for &s in &data[take..] {
+                let v: f32 = s.to_sample();
+                sum_sq += v * v;
+            }
+            count = data.len();
+        } else {
+            let frames = data.len() / channels;
+            let take_frames = frames.min(remaining);
+            buf.reserve(take_frames);
+            let inv_ch = 1.0 / channels as f32;
+            for (idx, chunk) in data.chunks_exact(channels).enumerate() {
+                let mut acc = 0.0f32;
+                for &s in chunk {
+                    acc += s.to_sample::<f32>();
                 }
+                let mono = acc * inv_ch;
+                if idx < take_frames {
+                    buf.push(mono);
+                }
+                sum_sq += mono * mono;
+            }
+            count = frames;
+        }
+    }
+
+    if count > 0 {
+        let rms = (sum_sq / count as f32).sqrt();
+        level_bits.store(rms.to_bits(), Ordering::Release);
+        level_dirty.store(true, Ordering::Release);
+    }
+}
+
+struct CaptureSink {
+    channels: usize,
+    max_samples: usize,
+    buffer: Arc<Mutex<Vec<f32>>>,
+    level_bits: Arc<AtomicU32>,
+    level_dirty: Arc<AtomicBool>,
+    err_app: tauri::AppHandle,
+}
+
+fn build_typed_stream<T: cpal::SizedSample + cpal::Sample + Send + 'static>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    sink: CaptureSink,
+) -> Result<cpal::Stream, String>
+where
+    f32: cpal::FromSample<T>,
+{
+    let error_emitted = Arc::new(AtomicBool::new(false));
+    let err_app = sink.err_app;
+    let channels = sink.channels;
+    let max_samples = sink.max_samples;
+    let buffer = sink.buffer;
+    let level_bits = sink.level_bits;
+    let level_dirty = sink.level_dirty;
+
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                process_chunk(
+                    data,
+                    channels,
+                    max_samples,
+                    &buffer,
+                    &level_bits,
+                    &level_dirty,
+                );
             },
-            |err| {
-                eprintln!("Audio stream error: {}", err);
+            move |err| {
+                eprintln!("[Sottora] Audio stream error: {}", err);
+                if !error_emitted.swap(true, Ordering::AcqRel) {
+                    let _ = err_app.emit("audio-error", map_audio_error(&err.to_string()));
+                }
             },
             None,
         )
-        .map_err(|e| format!("Failed to build input stream: {}", e))?;
-
-    Ok((stream, buffer, sample_rate))
+        .map_err(|e| map_audio_error(&e.to_string()))
 }
 
-/// Encode mono f32 samples as 16-bit PCM WAV at the capture device's native rate.
-fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, String> {
-    let spec = WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
+fn open_stream(app: tauri::AppHandle) -> Result<ActiveCapture, String> {
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or_else(|| {
+        "Микрофон не найден. Проверьте подключение устройства записи.".to_string()
+    })?;
 
-    let mut cursor = Cursor::new(Vec::with_capacity(samples.len() * 2 + 44));
-    {
-        let mut writer =
-            WavWriter::new(&mut cursor, spec).map_err(|e| format!("WAV write error: {}", e))?;
+    let default_config = device
+        .default_input_config()
+        .map_err(|e| map_audio_error(&e.to_string()))?;
 
-        for &sample in samples {
-            let s = (sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
-            writer
-                .write_sample(s)
-                .map_err(|e| format!("WAV sample error: {}", e))?;
-        }
-
-        writer
-            .finalize()
-            .map_err(|e| format!("WAV finalize error: {}", e))?;
+    let sample_format = default_config.sample_format();
+    // Capture at the device's native rate; speech.rs resamples cleanly to 16 kHz afterward.
+    let config: cpal::StreamConfig = default_config.into();
+    let sample_rate = config.sample_rate.0;
+    let channels = config.channels as usize;
+    if channels == 0 {
+        return Err("Микрофон вернул 0 аудиоканалов.".to_string());
+    }
+    if sample_rate == 0 {
+        return Err("Микрофон вернул нулевую частоту дискретизации.".to_string());
     }
 
-    Ok(cursor.into_inner())
+    let max_samples = (sample_rate as usize).saturating_mul(MAX_RECORDING_SECS);
+    let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    let level_dirty = Arc::new(AtomicBool::new(false));
+    let emitter_stop = Arc::new(AtomicBool::new(false));
+
+    let sink = CaptureSink {
+        channels,
+        max_samples,
+        buffer: Arc::clone(&buffer),
+        level_bits: Arc::clone(&level_bits),
+        level_dirty: Arc::clone(&level_dirty),
+        err_app: app.clone(),
+    };
+
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => build_typed_stream::<f32>(&device, &config, sink)?,
+        cpal::SampleFormat::I16 => build_typed_stream::<i16>(&device, &config, sink)?,
+        cpal::SampleFormat::U16 => build_typed_stream::<u16>(&device, &config, sink)?,
+        cpal::SampleFormat::I32 => build_typed_stream::<i32>(&device, &config, sink)?,
+        cpal::SampleFormat::I8 => build_typed_stream::<i8>(&device, &config, sink)?,
+        cpal::SampleFormat::U8 => build_typed_stream::<u8>(&device, &config, sink)?,
+        other => {
+            return Err(format!("Неподдерживаемый формат аудио: {:?}", other));
+        }
+    };
+
+    // Lightweight emitter thread keeps IPC out of the real-time WASAPI callback.
+    let stop_flag = Arc::clone(&emitter_stop);
+    std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            std::thread::sleep(LEVEL_EMIT_INTERVAL);
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if level_dirty.swap(false, Ordering::AcqRel) {
+                let rms = f32::from_bits(level_bits.load(Ordering::Acquire));
+                let _ = app.emit("audio-level", rms);
+            }
+        }
+    });
+
+    Ok(ActiveCapture {
+        _stream: stream,
+        buffer,
+        sample_rate,
+        emitter_stop,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_windows_mic_permission_error() {
+        let msg = map_audio_error("WASAPI error 0x80070005 (Access is denied)");
+        assert!(msg.contains("Конфиденциальность"));
+        let msg2 = map_audio_error("Audio device invalidated");
+        assert!(msg2.contains("отключён"));
+    }
+
+    #[test]
+    fn downmixes_stereo_and_converts_integer_sample_formats() {
+        let buf = Mutex::new(Vec::new());
+        let bits = AtomicU32::new(0);
+        let dirty = AtomicBool::new(false);
+
+        // Stereo i16: L = +16384 (~0.5), R = 0 -> mono ~0.25
+        process_chunk::<i16>(&[16384, 0, -16384, 0], 2, 100, &buf, &bits, &dirty);
+        let guard = buf.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!((guard[0] - 0.25).abs() < 0.01);
+        assert!((guard[1] + 0.25).abs() < 0.01);
+        assert!(dirty.load(Ordering::Acquire));
+        assert!(f32::from_bits(bits.load(Ordering::Acquire)) > 0.2);
+    }
+
+    #[test]
+    fn enforces_max_recording_cap_and_zero_channel_guard() {
+        let buf = Mutex::new(Vec::new());
+        let bits = AtomicU32::new(0);
+        let dirty = AtomicBool::new(false);
+
+        process_chunk::<f32>(&[0.5, 0.5, 0.5], 0, 10, &buf, &bits, &dirty);
+        assert!(buf.lock().unwrap().is_empty());
+
+        process_chunk::<f32>(&[0.5; 10], 1, 4, &buf, &bits, &dirty);
+        assert_eq!(buf.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn abort_when_idle_succeeds_cleanly() {
+        let mut rec = AudioRecorder::default();
+        assert!(rec.abort().is_ok());
+        assert!(rec.stop().is_err());
+    }
 }

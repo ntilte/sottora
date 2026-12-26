@@ -1,17 +1,19 @@
 //! Groq cloud transcription (OpenAI-compatible endpoint, free tier).
 //!
-//! The local server does a lot of cleanup that a bare API call does not: VAD, the
-//! silence-hallucination trim, the dictionary prompt wrapper and the repeat collapse.
-//! This module (together with `speech`) recreates that on our side so switching engines does
-//! not make the output noticeably worse.
+//! Uses system proxies (including SOCKS), reuses a pooled keep-alive client with a 60 s prewarm
+//! cooldown, encodes captured audio to WAV only once, and applies unified `text_post` cleanup.
 
-use crate::speech;
+use crate::audio::RecordedAudio;
+use crate::{settings, speech, text_post};
 use reqwest::multipart;
-use std::sync::OnceLock;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const GROQ_BASE: &str = "https://api.groq.com/openai/v1/audio";
-/// Cheap unauthenticated endpoint used only to open the connection ahead of time.
+/// Unauthenticated endpoint used only to pre-establish TCP + TLS while the user speaks.
 const WARMUP_URL: &str = "https://api.groq.com/openai/v1/models";
 /// Speech models Groq offers. Turbo is the default: faster and cheaper on the free quota.
 pub const MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
@@ -21,61 +23,61 @@ const TRANSLATE_MODEL: &str = "whisper-large-v3";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// A 429 that clears within this long is waited out once; anything longer is reported.
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(5);
+/// Avoid spamming 401 warmup probes on back-to-back dictations while the socket is still warm.
+const PREWARM_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Phrases Whisper invents on silence or noise: subtitle credits it saw in training data.
-const HALLUCINATION_MARKERS: &[&str] = &[
-    "продолжение следует",
-    "субтитры сделал",
-    "субтитры создавал",
-    "субтитры подогнал",
-    "редактор субтитров",
-    "dimatorzok",
-    "спасибо за просмотр",
-    "подписывайтесь на канал",
-    "thank you for watching",
-    "thanks for watching",
-    "subtitles by",
-];
+const KEYRING_SERVICE: &str = "Sottora";
+const KEYRING_USER: &str = "groq_api_key";
 
-/// One client for the whole app, so its connection pool survives between dictations.
-///
-/// Opening a fresh TLS connection to Groq is usually ~60 ms, but on this network it
-/// occasionally takes 7-8 s (measured). A new client per request paid that on every
-/// dictation; a shared, kept-alive connection pays it at most once in a while, and
-/// `prewarm` moves even that into the time the user is still talking.
+static LAST_GROQ_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn touch_activity() {
+    let mut guard = LAST_GROQ_ACTIVITY.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some(Instant::now());
+}
+
+fn should_prewarm() -> bool {
+    let mut guard = LAST_GROQ_ACTIVITY.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    if let Some(prev) = *guard {
+        if now.duration_since(prev) < PREWARM_COOLDOWN {
+            return false;
+        }
+    }
+    *guard = Some(now);
+    true
+}
+
+/// Shared client preserving the kept-alive TLS socket and honoring system HTTP/SOCKS proxies.
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            // Keep the warm connection around between dictations. An idle socket costs nothing.
             .pool_idle_timeout(Duration::from_secs(300))
             .tcp_keepalive(Duration::from_secs(30))
-            // A handshake that stalls this long is abandoned and retried on a fresh connection,
-            // which in practice comes up in well under a second.
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
-/// Open (or refresh) the connection to Groq in the background while the user is speaking.
-/// No key is sent, so this neither touches the account nor counts against any limit.
+/// Open (or refresh) the connection to Groq in the background while the user speaks,
+/// rate-limited to at most once every 60 seconds of inactivity.
 pub async fn prewarm() {
+    if !should_prewarm() {
+        return;
+    }
     if let Ok(response) = client()
         .get(WARMUP_URL)
         .timeout(Duration::from_secs(20))
         .send()
         .await
     {
-        // Drain the (tiny 401) body so the connection goes back into the pool for reuse.
         let _ = response.bytes().await;
     }
 }
 
-pub const KEYRING_SERVICE: &str = "Sottora";
-pub const KEYRING_USER: &str = "groq_api_key";
-
-/// The Groq key lives in Windows Credential Manager, never in settings.json.
+/// The Groq key lives in Windows Credential Manager, never in `settings.json`.
 pub fn read_key() -> Option<String> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .ok()?
@@ -111,71 +113,7 @@ pub fn effective_model(chosen: &str, translate: bool) -> &'static str {
         .unwrap_or(DEFAULT_MODEL)
 }
 
-/// Same as `build_whisper_prompt` in server.py: a bare word list makes Whisper drop punctuation,
-/// so the dictionary is wrapped into a properly punctuated sentence.
-fn build_whisper_prompt(raw_words: &str, language: &str) -> Option<String> {
-    let words: Vec<&str> = raw_words
-        .split([',', '\n'])
-        .map(str::trim)
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.is_empty() {
-        return None;
-    }
-    let list = words.join(", ");
-    Some(if language == "ru" {
-        format!(
-            "В тексте могут встречаться следующие термины: {}. Расставляй знаки препинания.",
-            list
-        )
-    } else {
-        format!("The following terms may appear: {}. Use proper punctuation.", list)
-    })
-}
-
-/// Same as `collapse_runaway_repeats` in server.py: three or more identical words separated only
-/// by whitespace become one word. Two in a row is left alone on purpose.
-fn collapse_runaway_repeats(text: &str) -> String {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let is_bare = |t: &str| t.chars().all(char::is_alphanumeric);
-    // The word part of a token, i.e. without trailing punctuation, lowercased.
-    let word = |t: &str| {
-        t.trim_end_matches(|c: char| !c.is_alphanumeric())
-            .to_lowercase()
-    };
-
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        let key = word(tokens[i]);
-        let mut j = i + 1;
-        // The run continues only while the previous token had no punctuation after it.
-        while j < tokens.len() && !key.is_empty() && is_bare(tokens[j - 1]) && word(tokens[j]) == key {
-            j += 1;
-        }
-        if j - i >= 3 {
-            // Keep the first spelling, plus whatever punctuation closed the run.
-            let last = tokens[j - 1];
-            let tail = &last[last.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
-            out.push(format!("{}{}", tokens[i], tail));
-        } else {
-            out.extend(tokens[i..j].iter().map(|t| t.to_string()));
-        }
-        i = j;
-    }
-    out.join(" ")
-}
-
-fn is_hallucination(segment: &str) -> bool {
-    let lower = segment.to_lowercase();
-    HALLUCINATION_MARKERS.iter().any(|m| {
-        // Only drop short segments that are essentially the stock phrase,
-        // never a real sentence that happens to contain it.
-        lower.contains(m) && lower.chars().count() <= m.chars().count() + 25
-    })
-}
-
-/// "через 40 с" / "через 3 мин" for a Retry-After value.
+/// `"через 40 с"` / `"через 3 мин"` for a Retry-After value.
 fn human_wait(wait: Duration) -> String {
     let secs = wait.as_secs().max(1);
     if secs < 120 {
@@ -199,12 +137,7 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .map(Duration::from_secs_f64)
 }
 
-/// Rate-limit state as Groq reported it on the most recent response.
-///
-/// On audio endpoints Groq sends `x-ratelimit-*-requests` (requests per day) and
-/// `x-ratelimit-*-audio-seconds` (audio seconds per hour); the latter is not in the docs but
-/// was observed on real responses. Both quotas refill continuously, and `reset_*` is the time
-/// until fully refilled. Every `x-ratelimit-*` header is also kept verbatim in `raw`.
+/// Rate-limit state reported on the most recent Groq response.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Limits {
@@ -217,16 +150,19 @@ pub struct Limits {
     pub reset_audio_secs: Option<f64>,
     /// Unix time (seconds) of the response these numbers came from.
     pub captured_at: u64,
-    pub raw: std::collections::BTreeMap<String, String>,
 }
 
-/// Parse Groq's reset durations: "2m59.56s", "7.66s", "1h2m3s", "250ms".
+/// Parse Groq's reset durations: `"2m59.56s"`, `"7.66s"`, `"1h2m3s"`, `"250ms"`.
+/// Rejects non-finite and negative values.
 fn parse_reset(text: &str) -> Option<f64> {
     let text = text.trim();
-    if let Ok(plain) = text.parse::<f64>() {
-        return Some(plain);
+    if text.is_empty() || text.starts_with('-') || text.starts_with('+') {
+        return None;
     }
-    let mut total = 0.0;
+    if let Ok(plain) = text.parse::<f64>() {
+        return (plain.is_finite() && plain >= 0.0).then_some(plain);
+    }
+    let mut total = 0.0f64;
     let mut number = String::new();
     let mut chars = text.chars().peekable();
     let mut matched = false;
@@ -236,6 +172,9 @@ fn parse_reset(text: &str) -> Option<f64> {
             continue;
         }
         let value: f64 = number.parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
         number.clear();
         let unit_secs = match c {
             'h' => 3600.0,
@@ -250,41 +189,157 @@ fn parse_reset(text: &str) -> Option<f64> {
         total += value * unit_secs;
         matched = true;
     }
-    (matched && number.is_empty()).then_some(total)
+    (matched && number.is_empty() && total.is_finite() && total >= 0.0).then_some(total)
 }
 
 impl Limits {
     fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Limits> {
-        let raw: std::collections::BTreeMap<String, String> = headers
-            .iter()
-            .filter(|(name, _)| name.as_str().starts_with("x-ratelimit-"))
-            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
-            .collect();
-        if raw.is_empty() {
+        let get = |name: &str| -> Option<&str> { headers.get(name)?.to_str().ok().map(str::trim) };
+        let num = |name: &str| -> Option<u64> { get(name)?.parse::<u64>().ok() };
+
+        let limit_requests = num("x-ratelimit-limit-requests");
+        let remaining_requests = num("x-ratelimit-remaining-requests");
+        let reset_requests_secs = get("x-ratelimit-reset-requests").and_then(parse_reset);
+        let limit_audio_seconds = num("x-ratelimit-limit-audio-seconds");
+        let remaining_audio_seconds = num("x-ratelimit-remaining-audio-seconds");
+        let reset_audio_secs = get("x-ratelimit-reset-audio-seconds").and_then(parse_reset);
+
+        if limit_requests.is_none()
+            && remaining_requests.is_none()
+            && reset_requests_secs.is_none()
+            && limit_audio_seconds.is_none()
+            && remaining_audio_seconds.is_none()
+            && reset_audio_secs.is_none()
+        {
             return None;
         }
-        let num = |key: &str| raw.get(key).and_then(|v| v.trim().parse::<u64>().ok());
+
         Some(Limits {
-            limit_requests: num("x-ratelimit-limit-requests"),
-            remaining_requests: num("x-ratelimit-remaining-requests"),
-            reset_requests_secs: raw.get("x-ratelimit-reset-requests").and_then(|v| parse_reset(v)),
-            limit_audio_seconds: num("x-ratelimit-limit-audio-seconds"),
-            remaining_audio_seconds: num("x-ratelimit-remaining-audio-seconds"),
-            reset_audio_secs: raw
-                .get("x-ratelimit-reset-audio-seconds")
-                .and_then(|v| parse_reset(v)),
+            limit_requests,
+            remaining_requests,
+            reset_requests_secs,
+            limit_audio_seconds,
+            remaining_audio_seconds,
+            reset_audio_secs,
             captured_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
-            raw,
         })
+    }
+}
+
+fn limits_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("groq_limits.json")
+}
+
+pub fn load_limits(data_dir: &Path) -> Option<Limits> {
+    let raw = fs::read_to_string(limits_path(data_dir)).ok()?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str(clean).ok()
+}
+
+pub fn store_limits(data_dir: &Path, limits: &Limits) {
+    if let Ok(json) = serde_json::to_string_pretty(limits) {
+        let _ = settings::atomic_write(&limits_path(data_dir), json.as_bytes());
+    }
+}
+
+/// `"2026-11-14 15:05:28 UTC"` from a Unix timestamp (Howard Hinnant's civil-from-days).
+pub fn utc_timestamp(unix: u64) -> String {
+    let (days, secs) = ((unix / 86_400) as i64, unix % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        year,
+        month,
+        day,
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+fn sanitize_log_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Append one timing/size line per Groq dictation to `groq.log` (never logging transcript text).
+pub fn log_request(
+    data_dir: &Path,
+    trace: &Trace,
+    result: &Result<String, String>,
+    total_ms: u128,
+) {
+    let path = data_dir.join("groq.log");
+    if fs::metadata(&path)
+        .map(|m| m.len() > 256 * 1024)
+        .unwrap_or(false)
+    {
+        let _ = fs::rename(&path, path.with_extension("log.old"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let attempts = trace
+        .attempts
+        .iter()
+        .map(|(ms, how)| format!("{} ms ({})", ms, sanitize_log_field(how)))
+        .collect::<Vec<_>>()
+        .join(", then ");
+    let outcome = match result {
+        Ok(text) => format!("ok, {} chars", text.chars().count()),
+        Err(e) => sanitize_log_field(e),
+    };
+    let line = format!(
+        "{} | {} | speech {:.1} s, upload {} KB, prepare {} ms | request: {} | total {} ms | {}\n",
+        utc_timestamp(now),
+        if trace.model.is_empty() {
+            "-"
+        } else {
+            trace.model
+        },
+        trace.speech_seconds,
+        trace.upload_bytes / 1024,
+        trace.prepare_ms,
+        if attempts.is_empty() {
+            "not sent".to_string()
+        } else {
+            attempts
+        },
+        total_ms,
+        outcome
+    );
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn format_http_error(code: u16, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("Groq: ошибка сервера ({})", code)
+    } else {
+        format!("Groq {}: {}", code, detail)
     }
 }
 
 enum Attempt {
     Done(serde_json::Value),
-    /// Worth one more try after this pause (network blip, Groq 5xx, a short rate-limit wait).
     Retry(Duration, String),
     Fail(String),
 }
@@ -305,34 +360,60 @@ async fn send_once(
         .await
     {
         Ok(r) => r,
-        // Checked before is_timeout: a stalled handshake reports both, and unlike a stalled
-        // response it is worth retrying at once on a fresh connection.
+        // Checked before is_timeout: a stalled handshake reports both and is worth retrying immediately.
         Err(e) if e.is_connect() => {
             return Attempt::Retry(
                 Duration::from_millis(200),
                 "Groq недоступен, проверьте интернет".to_string(),
             )
         }
-        // A full timeout already cost a minute; retrying would make the user wait two.
         Err(e) if e.is_timeout() => return Attempt::Fail("Groq не ответил за 60 с".to_string()),
-        Err(e) => return Attempt::Retry(Duration::from_millis(800), format!("Groq: ошибка сети: {}", e)),
+        Err(e) => {
+            return Attempt::Retry(
+                Duration::from_millis(800),
+                format!("Groq: ошибка сети: {}", e),
+            )
+        }
     };
+
+    touch_activity();
 
     let status = response.status();
     let wait = retry_after(&response);
-    // Every response carries the quota, a 429 included (that's the one showing zero left).
     if let Some(fresh) = Limits::from_headers(response.headers()) {
         *limits = Some(fresh);
     }
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .unwrap_or_else(|_| serde_json::json!({}));
+
+    let body = match response.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return Attempt::Retry(
+                Duration::from_millis(400),
+                format!("Groq: обрыв при чтении ответа: {}", e),
+            )
+        }
+    };
+
     if status.is_success() {
-        return Attempt::Done(json);
+        return match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(json)
+                if json.is_object()
+                    && (json.get("text").is_some() || json.get("segments").is_some()) =>
+            {
+                Attempt::Done(json)
+            }
+            _ => Attempt::Retry(
+                Duration::from_millis(400),
+                "Groq вернул некорректный ответ".to_string(),
+            ),
+        };
     }
 
-    let detail = json["error"]["message"].as_str().unwrap_or("").to_string();
+    let detail = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|j| j["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_default();
+
     match status.as_u16() {
         401 | 403 => Attempt::Fail("Groq: неверный API-ключ".to_string()),
         413 => Attempt::Fail("Groq: запись слишком длинная".to_string()),
@@ -346,17 +427,17 @@ async fn send_once(
                 _ => Attempt::Fail(message),
             }
         }
-        code if code >= 500 => {
-            Attempt::Retry(Duration::from_millis(1000), format!("Groq {}: {}", code, detail))
-        }
-        code => Attempt::Fail(format!("Groq {}: {}", code, detail)),
+        code if code >= 500 => Attempt::Retry(
+            Duration::from_millis(1000),
+            format_http_error(code, &detail),
+        ),
+        code => Attempt::Fail(format_http_error(code, &detail)),
     }
 }
 
-/// Turn a verbose_json response into the final text.
+/// Turn a `verbose_json` response into the final cleaned text.
 fn extract_text(json: &serde_json::Value) -> String {
-    // Mirror Whisper's own no-speech rule (the local server applies it while decoding):
-    // drop a segment when it is probably silence AND the model was unsure of it.
+    // Mirror Whisper's no-speech rule (no_speech_prob > 0.6 && avg_logprob < -1.0).
     let text = match json["segments"].as_array() {
         Some(segments) => segments
             .iter()
@@ -367,33 +448,29 @@ fn extract_text(json: &serde_json::Value) -> String {
             })
             .filter_map(|s| s["text"].as_str())
             .map(str::trim)
-            .filter(|t| !t.is_empty() && !is_hallucination(t))
+            .filter(|t| !t.is_empty() && !text_post::is_hallucination(t))
             .collect::<Vec<_>>()
             .join(" "),
         None => json["text"].as_str().unwrap_or("").trim().to_string(),
     };
-    collapse_runaway_repeats(&text)
+    text_post::post_process(&text)
 }
 
-/// What happened during one transcription, for the quota display and the timing log.
+/// Diagnostics for one Groq transcription (quota display + timing log).
 #[derive(Debug, Default)]
 pub struct Trace {
-    /// Quota from the last response Groq sent, if any reached us.
     pub limits: Option<Limits>,
     pub model: &'static str,
-    /// Length of the speech actually sent, after trimming.
     pub speech_seconds: f32,
     pub upload_bytes: usize,
-    /// Time spent locally on decode, gate, resample and encode.
     pub prepare_ms: u128,
-    /// One entry per attempt: how long it took and how it ended.
     pub attempts: Vec<(u128, String)>,
 }
 
-/// Transcribe through Groq's hosted Whisper. A clip with no speech is never sent and comes
-/// back as `Err(speech::SILENT_CLIP)`. `trace` is filled in either way.
+/// Transcribe raw captured audio through Groq's hosted Whisper with a single 16 kHz WAV encode.
+/// Silent clips are never sent and return `Err(speech::SILENT_CLIP)`.
 pub async fn transcribe(
-    wav_bytes: Vec<u8>,
+    audio: RecordedAudio,
     api_key: &str,
     model: &str,
     language: &str,
@@ -402,25 +479,37 @@ pub async fn transcribe(
     trace: &mut Trace,
 ) -> Result<String, String> {
     let prepare_started = Instant::now();
-    let speech = speech::speech_16k(&wav_bytes)?.ok_or_else(|| speech::SILENT_CLIP.to_string())?;
-    let wav = speech::encode_wav_16k(&speech)?;
+    let (speech_len, wav) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<u8>), String> {
+            let speech_samples = speech::prepare_16k(&audio.samples, audio.sample_rate)
+                .ok_or_else(|| speech::SILENT_CLIP.to_string())?;
+            let wav = speech::encode_wav_16k(&speech_samples)?;
+            Ok((speech_samples.len(), wav))
+        })
+        .await
+        .map_err(|e| format!("Ошибка обработки аудио: {}", e))??;
+
     trace.prepare_ms = prepare_started.elapsed().as_millis();
-    trace.speech_seconds = speech.len() as f32 / speech::SAMPLE_RATE as f32;
+    trace.speech_seconds = speech_len as f32 / speech::SAMPLE_RATE as f32;
     trace.upload_bytes = wav.len();
 
     let model = effective_model(model, translate);
     trace.model = model;
-    let endpoint = if translate { "translations" } else { "transcriptions" };
+    let endpoint = if translate {
+        "translations"
+    } else {
+        "transcriptions"
+    };
     let url = format!("{}/{}", GROQ_BASE, endpoint);
-    // Translation always targets English, so the prompt has to be English too.
-    let prompt = build_whisper_prompt(raw_prompt, if translate { "en" } else { language });
+    // Translation always targets English, so the style prompt must be in English too.
+    let prompt =
+        text_post::build_whisper_prompt(raw_prompt, if translate { "en" } else { language });
 
-    // multipart::Form can't be cloned, so each attempt builds its own.
     let make_form = || -> Result<multipart::Form, String> {
         let file_part = multipart::Part::bytes(wav.clone())
             .file_name("recording.wav")
             .mime_str("audio/wav")
-            .map_err(|e| format!("MIME error: {}", e))?;
+            .map_err(|e| format!("Ошибка MIME: {}", e))?;
         let mut form = multipart::Form::new()
             .part("file", file_part)
             .text("model", model)
@@ -435,8 +524,6 @@ pub async fn transcribe(
         Ok(form)
     };
 
-    // Up to two attempts: one retry for transient failures, so a network blip doesn't eat
-    // a long dictation.
     for attempt in 1..=2 {
         let started = Instant::now();
         let outcome = send_once(client(), &url, api_key, make_form()?, &mut trace.limits).await;
@@ -467,42 +554,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collapses_three_or_more() {
-        assert_eq!(collapse_runaway_repeats("да да да да"), "да");
-        assert_eq!(collapse_runaway_repeats("ну да да да."), "ну да.");
-        assert_eq!(collapse_runaway_repeats("Да да ДА, хорошо"), "Да, хорошо");
-    }
-
-    #[test]
-    fn keeps_pairs_and_punctuated_runs() {
-        assert_eq!(collapse_runaway_repeats("да да"), "да да");
-        assert_eq!(collapse_runaway_repeats("да, да, да"), "да, да, да");
-        assert_eq!(collapse_runaway_repeats("привет мир"), "привет мир");
-    }
-
-    #[test]
-    fn hallucination_filter_is_narrow() {
-        assert!(is_hallucination("Продолжение следует..."));
-        assert!(is_hallucination("Субтитры сделал DimaTorzok"));
-        assert!(!is_hallucination(
-            "Я написал, что продолжение следует, в конце длинного письма коллегам по работе"
-        ));
-    }
-
-    #[test]
-    fn prompt_wrapping() {
-        assert_eq!(build_whisper_prompt(" , ", "ru"), None);
-        assert_eq!(
-            build_whisper_prompt("агента, Sottora", "ru").unwrap(),
-            "В тексте могут встречаться следующие термины: агента, Sottora. Расставляй знаки препинания."
-        );
-    }
-
-    #[test]
     fn model_choice() {
-        assert_eq!(effective_model("whisper-large-v3", false), "whisper-large-v3");
-        assert_eq!(effective_model("whisper-large-v3-turbo", false), "whisper-large-v3-turbo");
-        assert_eq!(effective_model("whisper-large-v3-turbo", true), "whisper-large-v3");
+        assert_eq!(
+            effective_model("whisper-large-v3", false),
+            "whisper-large-v3"
+        );
+        assert_eq!(
+            effective_model("whisper-large-v3-turbo", false),
+            "whisper-large-v3-turbo"
+        );
+        assert_eq!(
+            effective_model("whisper-large-v3-turbo", true),
+            "whisper-large-v3"
+        );
         assert_eq!(effective_model("something-retired", false), DEFAULT_MODEL);
     }
 
@@ -514,82 +578,47 @@ mod tests {
             { "text": " Продолжение следует...", "no_speech_prob": 0.3, "avg_logprob": -0.5 },
         ]});
         assert_eq!(extract_text(&json), "Привет, мир.");
+
+        // Fallback text field without segments still collapses repeats and filters hallucinations.
+        let fallback = serde_json::json!({ "text": "  да да да да  " });
+        assert_eq!(extract_text(&fallback), "да");
+        let hall = serde_json::json!({ "text": "Спасибо за просмотр!" });
+        assert_eq!(extract_text(&hall), "");
     }
 
     #[test]
-    fn wait_formatting() {
+    fn prewarm_cooldown_blocks_immediate_reprobe() {
+        touch_activity();
+        assert!(!should_prewarm(), "must not re-probe within 60 s cooldown");
+    }
+
+    #[test]
+    fn wait_and_http_error_formatting() {
         assert_eq!(human_wait(Duration::from_secs_f64(2.4)), "через 2 с");
         assert_eq!(human_wait(Duration::from_secs(400)), "через 7 мин");
-    }
-
-    fn tone_wav() -> Vec<u8> {
-        // 0.5 s of near-silence, 1 s of tone, 0.5 s of near-silence, at a 48 kHz device rate.
-        let samples: Vec<f32> = (0..96_000)
-            .map(|i| {
-                if (24_000..72_000).contains(&i) {
-                    (i as f32 * 0.05).sin() * 0.2
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: 48_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
-            for s in samples {
-                w.write_sample((s * 32767.0) as i16).unwrap();
-            }
-            w.finalize().unwrap();
-        }
-        cursor.into_inner()
-    }
-
-    #[tokio::test]
-    async fn silence_is_never_sent() {
-        // An invalid key would produce a 401 if anything went out; silence must stop earlier.
-        let silent = {
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: 48_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
-            for _ in 0..96_000 {
-                w.write_sample(0i16).unwrap();
-            }
-            w.finalize().unwrap();
-            cursor.into_inner()
-        };
-        let mut trace = Trace::default();
-        let err = transcribe(silent, "not-a-key", DEFAULT_MODEL, "ru", "", false, &mut trace)
-            .await
-            .unwrap_err();
-        assert_eq!(err, speech::SILENT_CLIP);
-        assert!(trace.attempts.is_empty(), "nothing may be sent for silence");
+        assert_eq!(format_http_error(502, ""), "Groq: ошибка сервера (502)");
+        assert_eq!(format_http_error(502, "   "), "Groq: ошибка сервера (502)");
+        assert_eq!(format_http_error(500, "overload"), "Groq 500: overload");
     }
 
     #[test]
-    fn reset_durations() {
+    fn reset_durations_reject_negative_and_non_finite() {
         assert_eq!(parse_reset("7.66s"), Some(7.66));
         assert!((parse_reset("2m59.56s").unwrap() - 179.56).abs() < 1e-9);
         assert_eq!(parse_reset("1h2m3s"), Some(3723.0));
         assert_eq!(parse_reset("250ms"), Some(0.25));
         assert_eq!(parse_reset("12"), Some(12.0));
+        assert_eq!(parse_reset("-5"), None);
+        assert_eq!(parse_reset("-5s"), None);
+        assert_eq!(parse_reset("NaN"), None);
+        assert_eq!(parse_reset("inf"), None);
+        assert_eq!(parse_reset("Infinity"), None);
         assert_eq!(parse_reset("soon"), None);
-        assert_eq!(parse_reset("5"), Some(5.0));
         assert_eq!(parse_reset("3x"), None);
     }
 
     #[test]
-    fn limits_from_headers() {
+    fn limits_from_headers_and_persistence() {
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
         let mut h = HeaderMap::new();
         for (k, v) in [
@@ -610,24 +639,51 @@ mod tests {
         assert_eq!(l.limit_audio_seconds, Some(7200));
         assert_eq!(l.remaining_audio_seconds, Some(7199));
         assert_eq!(l.reset_audio_secs, Some(0.5));
-        assert_eq!(l.raw.len(), 6, "every x-ratelimit header is kept, others are not");
         assert_eq!(Limits::from_headers(&HeaderMap::new()), None);
+
+        // Persisting and loading legacy JSON that still contains a `"raw"` field works cleanly.
+        let dir = std::env::temp_dir().join(format!("sottora_groq_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        store_limits(&dir, &l);
+        assert_eq!(load_limits(&dir), Some(l));
+
+        let legacy = r#"{"limit_requests":100,"raw":{"x-foo":"bar"}}"#;
+        fs::write(limits_path(&dir), legacy).unwrap();
+        assert_eq!(load_limits(&dir).unwrap().limit_requests, Some(100));
+        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Hits the real endpoint with a bogus key: proves URL, multipart shape and error mapping.
-    /// Run with `cargo test -- --ignored`.
+    #[test]
+    fn utc_timestamps_and_log_sanitization() {
+        assert_eq!(utc_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_timestamp(1_794_668_728), "2026-11-14 15:05:28 UTC");
+        assert_eq!(utc_timestamp(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(
+            sanitize_log_field("line1\r\nline2\nline3"),
+            "line1  line2 line3"
+        );
+    }
+
     #[tokio::test]
-    #[ignore]
-    async fn live_rejects_bad_key() {
-        prewarm().await;
-        for model in MODELS {
-            let mut trace = Trace::default();
-            let err = transcribe(tone_wav(), "gsk_invalid_test_key", model, "ru", "", false, &mut trace)
-                .await
-                .unwrap_err();
-            assert_eq!(err, "Groq: неверный API-ключ");
-            assert_eq!(trace.attempts.len(), 1, "a bad key must not be retried");
-            eprintln!("{} after prewarm: {:?}", model, trace.attempts);
-        }
+    async fn silence_is_never_sent() {
+        let silent = RecordedAudio {
+            samples: vec![0.0; 96_000],
+            sample_rate: 48_000,
+        };
+        let mut trace = Trace::default();
+        let err = transcribe(
+            silent,
+            "not-a-key",
+            DEFAULT_MODEL,
+            "ru",
+            "",
+            false,
+            &mut trace,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, speech::SILENT_CLIP);
+        assert!(trace.attempts.is_empty(), "nothing may be sent for silence");
     }
 }
