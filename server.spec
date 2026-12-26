@@ -9,7 +9,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ['ctranslate2', 'faster_whisper']
+hiddenimports = ['ctranslate2', 'faster_whisper', 'socksio', 'truststore']
 
 for pkg in ('faster_whisper', 'ctranslate2'):
     pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
@@ -30,6 +30,8 @@ EXCLUDES = [
     'cryptography', 'Cryptodome', 'secretstorage',
     'IPython', 'jupyter', 'notebook',
     'tkinter', 'test', 'unittest',
+    'typer', 'rich', 'pygments', 'markdown_it',
+    'pydoc', 'doctest', 'pdb', 'sqlite3',
 ]
 
 a = Analysis(
@@ -56,7 +58,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     # Keep the console subsystem: server.py logs with print(), and PyInstaller's windowed mode
     # gives it a null stdout. No window actually appears — Rust spawns this with CREATE_NO_WINDOW,
     # and running server.exe by hand for debugging then still shows its output.
@@ -72,7 +74,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='server',
 )

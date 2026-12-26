@@ -8,5 +8,7 @@
 
 -r requirements.txt
 
-nvidia-cublas-cu12==12.9.1.4
-nvidia-cudnn-cu12==9.20.0.48
+# Pinned to match ctranslate2==4.7.1's bundled cudnn64_9.dll (9.10.2.21) and preserve
+# compatibility with GTX 9xx/10xx GPUs and older CUDA 12 drivers.
+nvidia-cublas-cu12==12.8.5.5
+nvidia-cudnn-cu12==9.10.2.21

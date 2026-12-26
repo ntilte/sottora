@@ -1,0 +1,4 @@
+# Sottora transcription server — build-only tooling.
+# Install alongside requirements.txt (or requirements-cuda.txt) when freezing server.exe.
+
+pyinstaller==6.19.0

@@ -1,10 +1,15 @@
 # Sottora transcription server — runtime dependencies (CPU build).
 # Always install into a clean virtualenv to avoid bundling unnecessary packages.
 # For the CUDA build use requirements-cuda.txt instead.
+# For PyInstaller builds also install requirements-build.txt.
 
 faster-whisper==1.2.1
 ctranslate2==4.7.1
 Flask==3.1.0
+
+# Network / TLS compatibility (SOCKS proxies & Windows system root CAs)
+socksio==1.0.0
+truststore==0.10.5
 
 # Pulled in by faster-whisper; pinned so a rebuild reproduces the same bundle
 av==17.0.0
@@ -13,6 +18,3 @@ onnxruntime==1.24.4
 huggingface-hub==1.5.0
 numpy==2.4.2
 tqdm==4.67.3
-
-# Build tooling
-pyinstaller==6.19.0
