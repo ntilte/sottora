@@ -1,6 +1,7 @@
 mod audio;
 mod clipboard;
 mod groq;
+mod speech;
 mod transcribe;
 
 use audio::AudioRecorder;
@@ -38,6 +39,8 @@ struct Settings {
     translate_to_english: bool,
     /// "local" (faster-whisper server) or "groq" (cloud API).
     engine: String,
+    /// Groq model for transcription (translation always uses whisper-large-v3).
+    groq_model: String,
 }
 
 impl Default for Settings {
@@ -56,6 +59,7 @@ impl Default for Settings {
             translate_prompt: "".to_string(),
             translate_to_english: false,
             engine: "local".to_string(),
+            groq_model: groq::DEFAULT_MODEL.to_string(),
         }
     }
 }
@@ -111,6 +115,7 @@ fn snapshot_settings(state: &AppState) -> Settings {
         translate_prompt: state.translate_prompt.lock().unwrap().clone(),
         translate_to_english: *state.translate_to_english.lock().unwrap(),
         engine: state.engine.lock().unwrap().clone(),
+        groq_model: state.groq_model.lock().unwrap().clone(),
     }
 }
 
@@ -291,6 +296,9 @@ struct AppState {
     translate_prompt: Mutex<String>,
     translate_to_english: Mutex<bool>,
     engine: Mutex<String>,
+    groq_model: Mutex<String>,
+    /// Quota from the latest Groq response; also kept on disk so it survives a restart.
+    groq_limits: Mutex<Option<groq::Limits>>,
     /// False after the user unloads the local model (or switches to Groq): the server is
     /// stopped on purpose and must not be reported as crashed or restarted behind their back.
     server_wanted: Mutex<bool>,
@@ -381,6 +389,12 @@ fn start_recording(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> 
         let _ = app.global_shortcut().register(cancel_shortcut);
     }
 
+    // Open the connection to Groq while the user talks, so the upload doesn't also have to
+    // wait for a TCP + TLS handshake once they stop.
+    if state.engine.lock().map_err(|e| e.to_string())?.as_str() == "groq" {
+        tauri::async_runtime::spawn(groq::prewarm());
+    }
+
     let mut recorder = state.recorder.lock().map_err(|e| e.to_string())?;
     recorder.start(app)
 }
@@ -419,10 +433,27 @@ async fn stop_recording(
     let engine = state.engine.lock().map_err(|e| e.to_string())?.clone();
     if engine == "groq" {
         let key = groq::read_key().ok_or_else(|| "Не задан API-ключ Groq".to_string())?;
-        return groq::transcribe(wav_bytes, &key, &language, &prompt, translate).await;
+        let model = state.groq_model.lock().map_err(|e| e.to_string())?.clone();
+        // groq::transcribe runs the speech gate itself and also trims the clip to the speech.
+        let started = Instant::now();
+        let mut trace = groq::Trace::default();
+        let result =
+            groq::transcribe(wav_bytes, &key, &model, &language, &prompt, translate, &mut trace)
+                .await;
+        log_groq_request(&app, &trace, &result, started.elapsed().as_millis());
+        if let Some(limits) = trace.limits.take() {
+            store_groq_limits(&app, limits);
+        }
+        return result;
     }
     if !*state.server_wanted.lock().map_err(|e| e.to_string())? {
         return Err("Модель выгружена".to_string());
+    }
+
+    // Same gate for the local model: an empty clip shouldn't wake the GPU or risk a
+    // hallucination slipping past the server's own VAD. The server still gets the full clip.
+    if speech::speech_16k(&wav_bytes)?.is_none() {
+        return Err(speech::SILENT_CLIP.to_string());
     }
 
     transcribe::transcribe_audio(wav_bytes, &server_url, &language, &prompt, translate).await
@@ -606,7 +637,14 @@ fn update_settings(
     prompt: Option<String>,
     translate_prompt: Option<String>,
     translate_to_english: Option<bool>,
+    groq_model: Option<String>,
 ) -> Result<(), String> {
+    if let Some(gm) = groq_model {
+        if !groq::MODELS.contains(&gm.as_str()) {
+            return Err(format!("Unknown Groq model: {}", gm));
+        }
+        *state.groq_model.lock().map_err(|e| e.to_string())? = gm;
+    }
     if let Some(p) = port {
         *state.port.lock().map_err(|e| e.to_string())? = p;
     }
@@ -689,6 +727,96 @@ fn update_settings(
     save_settings_to_disk(&app, &snapshot_settings(&state));
 
     Ok(())
+}
+
+fn groq_limits_path(app: &tauri::AppHandle) -> PathBuf {
+    get_app_data_dir(app).join("groq_limits.json")
+}
+
+fn load_groq_limits(app: &tauri::AppHandle) -> Option<groq::Limits> {
+    serde_json::from_str(&fs::read_to_string(groq_limits_path(app)).ok()?).ok()
+}
+
+/// Remember the latest quota, persist it, and push it to the UI.
+fn store_groq_limits(app: &tauri::AppHandle, limits: groq::Limits) {
+    if let Ok(json) = serde_json::to_string_pretty(&limits) {
+        let _ = fs::write(groq_limits_path(app), json);
+    }
+    *app.state::<AppState>().groq_limits.lock().unwrap() = Some(limits.clone());
+    let _ = app.emit("groq-limits", limits);
+}
+
+/// "2026-11-14 16:05:28 UTC" from a Unix time, without pulling in a date crate.
+fn utc_timestamp(unix: u64) -> String {
+    let (days, secs) = ((unix / 86_400) as i64, unix % 86_400);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        year,
+        month,
+        day,
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// One line per Groq dictation in groq.log: timings and sizes only, never the text, so a
+/// slow request can be traced to the network, Groq, or our own processing.
+fn log_groq_request(
+    app: &tauri::AppHandle,
+    trace: &groq::Trace,
+    result: &Result<String, String>,
+    total_ms: u128,
+) {
+    use std::io::Write;
+    let path = get_app_data_dir(app).join("groq.log");
+    // Keep it small: roll over to groq.log.old past 256 KB.
+    if fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+        let _ = fs::rename(&path, path.with_extension("log.old"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let attempts = trace
+        .attempts
+        .iter()
+        .map(|(ms, how)| format!("{} ms ({})", ms, how))
+        .collect::<Vec<_>>()
+        .join(", then ");
+    let outcome = match result {
+        Ok(text) => format!("ok, {} chars", text.chars().count()),
+        Err(e) => e.clone(),
+    };
+    let line = format!(
+        "{} | {} | speech {:.1} s, upload {} KB, prepare {} ms | request: {} | total {} ms | {}\n",
+        utc_timestamp(now),
+        if trace.model.is_empty() { "-" } else { trace.model },
+        trace.speech_seconds,
+        trace.upload_bytes / 1024,
+        trace.prepare_ms,
+        if attempts.is_empty() { "not sent".to_string() } else { attempts },
+        total_ms,
+        outcome
+    );
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[tauri::command]
+fn get_groq_limits(state: tauri::State<'_, AppState>) -> Option<groq::Limits> {
+    state.groq_limits.lock().ok().and_then(|l| l.clone())
 }
 
 #[derive(serde::Serialize)]
@@ -1075,6 +1203,8 @@ pub fn run() {
             translate_prompt: Mutex::new("".to_string()),
             translate_to_english: Mutex::new(false),
             engine: Mutex::new("local".to_string()),
+            groq_model: Mutex::new(groq::DEFAULT_MODEL.to_string()),
+            groq_limits: Mutex::new(None),
             server_wanted: Mutex::new(false),
             server_process: Mutex::new(None),
             server_error: Mutex::new(None),
@@ -1101,6 +1231,7 @@ pub fn run() {
             load_local_model,
             set_engine,
             set_groq_key,
+            get_groq_limits,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -1122,6 +1253,10 @@ pub fn run() {
                 *state.translate_prompt.lock().unwrap() = saved.translate_prompt.clone();
                 *state.translate_to_english.lock().unwrap() = saved.translate_to_english;
                 *state.engine.lock().unwrap() = saved.engine.clone();
+                // A model Groq has since retired falls back to the default instead of failing.
+                *state.groq_model.lock().unwrap() =
+                    groq::effective_model(&saved.groq_model, false).to_string();
+                *state.groq_limits.lock().unwrap() = load_groq_limits(&app_handle);
             }
 
             // Reconcile saved autostart setting with current OS autostart registration state.
@@ -1270,4 +1405,14 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utc_timestamps() {
+        assert_eq!(super::utc_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(super::utc_timestamp(1_794_668_728), "2026-11-14 15:05:28 UTC");
+        assert_eq!(super::utc_timestamp(951_782_400), "2000-02-29 00:00:00 UTC");
+    }
 }

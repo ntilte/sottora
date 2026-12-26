@@ -956,3 +956,12 @@ body {
 .groq-hint a:hover {
   text-decoration: underline;
 }
+
+/* "Nothing was said" is a notice, not a failure: no red icon, muted text */
+#stateError.soft .error-icon {
+  display: none;
+}
+
+#stateError.soft .error-label {
+  color: rgba(255, 255, 255, 0.6);
+}

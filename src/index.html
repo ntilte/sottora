@@ -106,6 +106,14 @@
               autocomplete="off" spellcheck="false" />
           </div>
 
+          <div class="setting-row groq-only">
+            <label class="setting-label" title="Turbo быстрее и экономнее расходует бесплатный лимит; V3 точнее. Перевод на английский всегда идёт через V3.">Модель</label>
+            <select class="setting-select" id="settingGroqModel">
+              <option value="whisper-large-v3-turbo">V3 Turbo — быстрее</option>
+              <option value="whisper-large-v3">V3 — точнее</option>
+            </select>
+          </div>
+
           <div class="groq-only groq-hint" id="groqHint">
             Аудио отправляется в Groq. Ключ: <a href="#" id="linkGroqKeys">console.groq.com/keys</a>
           </div>

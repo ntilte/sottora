@@ -2,22 +2,25 @@
 //!
 //! The local server does a lot of cleanup that a bare API call does not: VAD, the
 //! silence-hallucination trim, the dictionary prompt wrapper and the repeat collapse.
-//! This module recreates that on our side so switching engines does not make the output
-//! noticeably worse.
+//! This module (together with `speech`) recreates that on our side so switching engines does
+//! not make the output noticeably worse.
 
+use crate::speech;
 use reqwest::multipart;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const GROQ_BASE: &str = "https://api.groq.com/openai/v1/audio";
-/// Fast and free; transcription only.
-const TRANSCRIBE_MODEL: &str = "whisper-large-v3-turbo";
-/// Turbo cannot translate, the full v3 can.
+/// Cheap unauthenticated endpoint used only to open the connection ahead of time.
+const WARMUP_URL: &str = "https://api.groq.com/openai/v1/models";
+/// Speech models Groq offers. Turbo is the default: faster and cheaper on the free quota.
+pub const MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
+pub const DEFAULT_MODEL: &str = "whisper-large-v3-turbo";
+/// Turbo cannot translate, so translation always uses the full v3.
 const TRANSLATE_MODEL: &str = "whisper-large-v3";
-const API_SAMPLE_RATE: u32 = 16_000;
-/// Shorter than this is a mis-tap of the hotkey, not speech.
-const MIN_SPEECH_SECONDS: f32 = 0.3;
-/// The loudest 30 ms window must reach this RMS (about -50 dBFS) or the clip counts as silence.
-/// Kept low on purpose: dropping real speech is far worse than one wasted request.
-const SILENCE_RMS: f32 = 0.003;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// A 429 that clears within this long is waited out once; anything longer is reported.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// Phrases Whisper invents on silence or noise: subtitle credits it saw in training data.
 const HALLUCINATION_MARKERS: &[&str] = &[
@@ -33,6 +36,41 @@ const HALLUCINATION_MARKERS: &[&str] = &[
     "thanks for watching",
     "subtitles by",
 ];
+
+/// One client for the whole app, so its connection pool survives between dictations.
+///
+/// Opening a fresh TLS connection to Groq is usually ~60 ms, but on this network it
+/// occasionally takes 7-8 s (measured). A new client per request paid that on every
+/// dictation; a shared, kept-alive connection pays it at most once in a while, and
+/// `prewarm` moves even that into the time the user is still talking.
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            // Keep the warm connection around between dictations. An idle socket costs nothing.
+            .pool_idle_timeout(Duration::from_secs(300))
+            .tcp_keepalive(Duration::from_secs(30))
+            // A handshake that stalls this long is abandoned and retried on a fresh connection,
+            // which in practice comes up in well under a second.
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Open (or refresh) the connection to Groq in the background while the user is speaking.
+/// No key is sent, so this neither touches the account nor counts against any limit.
+pub async fn prewarm() {
+    if let Ok(response) = client()
+        .get(WARMUP_URL)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        // Drain the (tiny 401) body so the connection goes back into the pool for reuse.
+        let _ = response.bytes().await;
+    }
+}
 
 pub const KEYRING_SERVICE: &str = "Sottora";
 pub const KEYRING_USER: &str = "groq_api_key";
@@ -61,74 +99,16 @@ pub fn write_key(key: &str) -> Result<(), String> {
     }
 }
 
-/// Decode our own mono 16-bit WAV back into f32 samples.
-fn decode_wav(wav: &[u8]) -> Result<(Vec<f32>, u32), String> {
-    let reader = hound::WavReader::new(std::io::Cursor::new(wav))
-        .map_err(|e| format!("WAV read error: {}", e))?;
-    let rate = reader.spec().sample_rate;
-    let samples = reader
-        .into_samples::<i16>()
-        .filter_map(Result::ok)
-        .map(|s| s as f32 / 32768.0)
-        .collect();
-    Ok((samples, rate))
-}
-
-/// Downsample to 16 kHz with a box filter (averaging), so high frequencies don't alias.
-/// Whisper resamples to 16 kHz anyway; doing it here cuts the upload about 3x and keeps long
-/// dictations under the API's 25 MB cap.
-fn resample_to_16k(samples: &[f32], rate: u32) -> Vec<f32> {
-    if rate == API_SAMPLE_RATE || samples.is_empty() {
-        return samples.to_vec();
+/// Which model actually serves a request: translation forces v3, unknown names fall back.
+pub fn effective_model(chosen: &str, translate: bool) -> &'static str {
+    if translate {
+        return TRANSLATE_MODEL;
     }
-    let ratio = rate as f64 / API_SAMPLE_RATE as f64;
-    let out_len = (samples.len() as f64 / ratio).floor() as usize;
-    let half = (ratio / 2.0).max(0.5);
-    (0..out_len)
-        .map(|i| {
-            let center = i as f64 * ratio;
-            let start = ((center - half).max(0.0) as usize).min(samples.len() - 1);
-            let end = ((center + half).ceil() as usize).clamp(start + 1, samples.len());
-            let window = &samples[start..end];
-            window.iter().sum::<f32>() / window.len() as f32
-        })
-        .collect()
-}
-
-/// True when the clip is too short or never rises above background noise.
-fn is_effectively_silent(samples: &[f32]) -> bool {
-    if (samples.len() as f32) < MIN_SPEECH_SECONDS * API_SAMPLE_RATE as f32 {
-        return true;
-    }
-    let window = (API_SAMPLE_RATE as usize * 30) / 1000;
-    let loudest = samples
-        .chunks(window)
-        .map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt())
-        .fold(0.0f32, f32::max);
-    loudest < SILENCE_RMS
-}
-
-fn encode_wav_16k(samples: &[f32]) -> Result<Vec<u8>, String> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: API_SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut cursor = std::io::Cursor::new(Vec::with_capacity(samples.len() * 2 + 44));
-    {
-        let mut writer = hound::WavWriter::new(&mut cursor, spec)
-            .map_err(|e| format!("WAV write error: {}", e))?;
-        for &s in samples {
-            writer
-                .write_sample((s * 32767.0).clamp(-32768.0, 32767.0) as i16)
-                .map_err(|e| format!("WAV sample error: {}", e))?;
-        }
-        writer
-            .finalize()
-            .map_err(|e| format!("WAV finalize error: {}", e))?;
-    }
-    Ok(cursor.into_inner())
+    MODELS
+        .iter()
+        .copied()
+        .find(|m| *m == chosen)
+        .unwrap_or(DEFAULT_MODEL)
 }
 
 /// Same as `build_whisper_prompt` in server.py: a bare word list makes Whisper drop punctuation,
@@ -195,78 +175,186 @@ fn is_hallucination(segment: &str) -> bool {
     })
 }
 
-/// Transcribe through Groq's hosted Whisper. Returns an empty string for silence.
-pub async fn transcribe(
-    wav_bytes: Vec<u8>,
-    api_key: &str,
-    language: &str,
-    raw_prompt: &str,
-    translate: bool,
-) -> Result<String, String> {
-    let (samples, rate) = decode_wav(&wav_bytes)?;
-    let samples = resample_to_16k(&samples, rate);
-    if is_effectively_silent(&samples) {
-        return Ok(String::new());
-    }
-    let wav = encode_wav_16k(&samples)?;
-
-    let (endpoint, model) = if translate {
-        ("translations", TRANSLATE_MODEL)
+/// "через 40 с" / "через 3 мин" for a Retry-After value.
+fn human_wait(wait: Duration) -> String {
+    let secs = wait.as_secs().max(1);
+    if secs < 120 {
+        format!("через {} с", secs)
     } else {
-        ("transcriptions", TRANSCRIBE_MODEL)
-    };
-    // Translation always targets English, so the prompt has to be English too.
-    let prompt_lang = if translate { "en" } else { language };
-
-    let file_part = multipart::Part::bytes(wav)
-        .file_name("recording.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| format!("MIME error: {}", e))?;
-    let mut form = multipart::Form::new()
-        .part("file", file_part)
-        .text("model", model)
-        .text("response_format", "verbose_json")
-        .text("temperature", "0");
-    if !translate && language != "auto" {
-        form = form.text("language", language.to_string());
+        format!("через {} мин", secs.div_ceil(60))
     }
-    if let Some(p) = build_whisper_prompt(raw_prompt, prompt_lang) {
-        form = form.text("prompt", p);
-    }
+}
 
-    let response = reqwest::Client::new()
-        .post(format!("{}/{}", GROQ_BASE, endpoint))
+/// Retry-After as sent by Groq: plain seconds, possibly fractional.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+/// Rate-limit state as Groq reported it on the most recent response.
+///
+/// On audio endpoints Groq sends `x-ratelimit-*-requests` (requests per day) and
+/// `x-ratelimit-*-audio-seconds` (audio seconds per hour); the latter is not in the docs but
+/// was observed on real responses. Both quotas refill continuously, and `reset_*` is the time
+/// until fully refilled. Every `x-ratelimit-*` header is also kept verbatim in `raw`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    pub limit_requests: Option<u64>,
+    pub remaining_requests: Option<u64>,
+    /// Seconds until the request quota is fully restored, measured at `captured_at`.
+    pub reset_requests_secs: Option<f64>,
+    pub limit_audio_seconds: Option<u64>,
+    pub remaining_audio_seconds: Option<u64>,
+    pub reset_audio_secs: Option<f64>,
+    /// Unix time (seconds) of the response these numbers came from.
+    pub captured_at: u64,
+    pub raw: std::collections::BTreeMap<String, String>,
+}
+
+/// Parse Groq's reset durations: "2m59.56s", "7.66s", "1h2m3s", "250ms".
+fn parse_reset(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(plain) = text.parse::<f64>() {
+        return Some(plain);
+    }
+    let mut total = 0.0;
+    let mut number = String::new();
+    let mut chars = text.chars().peekable();
+    let mut matched = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            number.push(c);
+            continue;
+        }
+        let value: f64 = number.parse().ok()?;
+        number.clear();
+        let unit_secs = match c {
+            'h' => 3600.0,
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                0.001
+            }
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return None,
+        };
+        total += value * unit_secs;
+        matched = true;
+    }
+    (matched && number.is_empty()).then_some(total)
+}
+
+impl Limits {
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Limits> {
+        let raw: std::collections::BTreeMap<String, String> = headers
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("x-ratelimit-"))
+            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
+            .collect();
+        if raw.is_empty() {
+            return None;
+        }
+        let num = |key: &str| raw.get(key).and_then(|v| v.trim().parse::<u64>().ok());
+        Some(Limits {
+            limit_requests: num("x-ratelimit-limit-requests"),
+            remaining_requests: num("x-ratelimit-remaining-requests"),
+            reset_requests_secs: raw.get("x-ratelimit-reset-requests").and_then(|v| parse_reset(v)),
+            limit_audio_seconds: num("x-ratelimit-limit-audio-seconds"),
+            remaining_audio_seconds: num("x-ratelimit-remaining-audio-seconds"),
+            reset_audio_secs: raw
+                .get("x-ratelimit-reset-audio-seconds")
+                .and_then(|v| parse_reset(v)),
+            captured_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            raw,
+        })
+    }
+}
+
+enum Attempt {
+    Done(serde_json::Value),
+    /// Worth one more try after this pause (network blip, Groq 5xx, a short rate-limit wait).
+    Retry(Duration, String),
+    Fail(String),
+}
+
+async fn send_once(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    form: multipart::Form,
+    limits: &mut Option<Limits>,
+) -> Attempt {
+    let response = match client
+        .post(url)
         .bearer_auth(api_key)
         .multipart(form)
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "Groq не ответил за 60 с".to_string()
-            } else if e.is_connect() {
-                "Groq недоступен, проверьте интернет".to_string()
-            } else {
-                format!("Groq: ошибка сети: {}", e)
-            }
-        })?;
+    {
+        Ok(r) => r,
+        // Checked before is_timeout: a stalled handshake reports both, and unlike a stalled
+        // response it is worth retrying at once on a fresh connection.
+        Err(e) if e.is_connect() => {
+            return Attempt::Retry(
+                Duration::from_millis(200),
+                "Groq недоступен, проверьте интернет".to_string(),
+            )
+        }
+        // A full timeout already cost a minute; retrying would make the user wait two.
+        Err(e) if e.is_timeout() => return Attempt::Fail("Groq не ответил за 60 с".to_string()),
+        Err(e) => return Attempt::Retry(Duration::from_millis(800), format!("Groq: ошибка сети: {}", e)),
+    };
 
     let status = response.status();
+    let wait = retry_after(&response);
+    // Every response carries the quota, a 429 included (that's the one showing zero left).
+    if let Some(fresh) = Limits::from_headers(response.headers()) {
+        *limits = Some(fresh);
+    }
     let json: serde_json::Value = response
         .json()
         .await
         .unwrap_or_else(|_| serde_json::json!({}));
-
-    if !status.is_success() {
-        let detail = json["error"]["message"].as_str().unwrap_or("").to_string();
-        return Err(match status.as_u16() {
-            401 | 403 => "Groq: неверный API-ключ".to_string(),
-            413 => "Groq: запись слишком длинная".to_string(),
-            429 => "Groq: лимит исчерпан, попробуйте позже".to_string(),
-            code => format!("Groq {}: {}", code, detail),
-        });
+    if status.is_success() {
+        return Attempt::Done(json);
     }
 
+    let detail = json["error"]["message"].as_str().unwrap_or("").to_string();
+    match status.as_u16() {
+        401 | 403 => Attempt::Fail("Groq: неверный API-ключ".to_string()),
+        413 => Attempt::Fail("Groq: запись слишком длинная".to_string()),
+        429 => {
+            let message = match wait {
+                Some(w) => format!("Groq: лимит исчерпан, повтор {}", human_wait(w)),
+                None => "Groq: лимит исчерпан, попробуйте позже".to_string(),
+            };
+            match wait {
+                Some(w) if w <= MAX_RATE_LIMIT_WAIT => Attempt::Retry(w, message),
+                _ => Attempt::Fail(message),
+            }
+        }
+        code if code >= 500 => {
+            Attempt::Retry(Duration::from_millis(1000), format!("Groq {}: {}", code, detail))
+        }
+        code => Attempt::Fail(format!("Groq {}: {}", code, detail)),
+    }
+}
+
+/// Turn a verbose_json response into the final text.
+fn extract_text(json: &serde_json::Value) -> String {
     // Mirror Whisper's own no-speech rule (the local server applies it while decoding):
     // drop a segment when it is probably silence AND the model was unsure of it.
     let text = match json["segments"].as_array() {
@@ -284,8 +372,94 @@ pub async fn transcribe(
             .join(" "),
         None => json["text"].as_str().unwrap_or("").trim().to_string(),
     };
+    collapse_runaway_repeats(&text)
+}
 
-    Ok(collapse_runaway_repeats(&text))
+/// What happened during one transcription, for the quota display and the timing log.
+#[derive(Debug, Default)]
+pub struct Trace {
+    /// Quota from the last response Groq sent, if any reached us.
+    pub limits: Option<Limits>,
+    pub model: &'static str,
+    /// Length of the speech actually sent, after trimming.
+    pub speech_seconds: f32,
+    pub upload_bytes: usize,
+    /// Time spent locally on decode, gate, resample and encode.
+    pub prepare_ms: u128,
+    /// One entry per attempt: how long it took and how it ended.
+    pub attempts: Vec<(u128, String)>,
+}
+
+/// Transcribe through Groq's hosted Whisper. A clip with no speech is never sent and comes
+/// back as `Err(speech::SILENT_CLIP)`. `trace` is filled in either way.
+pub async fn transcribe(
+    wav_bytes: Vec<u8>,
+    api_key: &str,
+    model: &str,
+    language: &str,
+    raw_prompt: &str,
+    translate: bool,
+    trace: &mut Trace,
+) -> Result<String, String> {
+    let prepare_started = Instant::now();
+    let speech = speech::speech_16k(&wav_bytes)?.ok_or_else(|| speech::SILENT_CLIP.to_string())?;
+    let wav = speech::encode_wav_16k(&speech)?;
+    trace.prepare_ms = prepare_started.elapsed().as_millis();
+    trace.speech_seconds = speech.len() as f32 / speech::SAMPLE_RATE as f32;
+    trace.upload_bytes = wav.len();
+
+    let model = effective_model(model, translate);
+    trace.model = model;
+    let endpoint = if translate { "translations" } else { "transcriptions" };
+    let url = format!("{}/{}", GROQ_BASE, endpoint);
+    // Translation always targets English, so the prompt has to be English too.
+    let prompt = build_whisper_prompt(raw_prompt, if translate { "en" } else { language });
+
+    // multipart::Form can't be cloned, so each attempt builds its own.
+    let make_form = || -> Result<multipart::Form, String> {
+        let file_part = multipart::Part::bytes(wav.clone())
+            .file_name("recording.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| format!("MIME error: {}", e))?;
+        let mut form = multipart::Form::new()
+            .part("file", file_part)
+            .text("model", model)
+            .text("response_format", "verbose_json")
+            .text("temperature", "0");
+        if !translate && language != "auto" {
+            form = form.text("language", language.to_string());
+        }
+        if let Some(p) = &prompt {
+            form = form.text("prompt", p.clone());
+        }
+        Ok(form)
+    };
+
+    // Up to two attempts: one retry for transient failures, so a network blip doesn't eat
+    // a long dictation.
+    for attempt in 1..=2 {
+        let started = Instant::now();
+        let outcome = send_once(client(), &url, api_key, make_form()?, &mut trace.limits).await;
+        let took = started.elapsed().as_millis();
+        match outcome {
+            Attempt::Done(json) => {
+                trace.attempts.push((took, "ok".to_string()));
+                return Ok(extract_text(&json));
+            }
+            Attempt::Fail(message) => {
+                trace.attempts.push((took, message.clone()));
+                return Err(message);
+            }
+            Attempt::Retry(pause, message) => {
+                trace.attempts.push((took, message.clone()));
+                if attempt == 2 {
+                    return Err(message);
+                }
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+    unreachable!("the loop always returns on its second attempt")
 }
 
 #[cfg(test)]
@@ -324,12 +498,41 @@ mod tests {
         );
     }
 
-    /// Hits the real endpoint with a bogus key: proves URL, multipart shape and error mapping.
-    /// Run with `cargo test -- --ignored`.
-    #[tokio::test]
-    #[ignore]
-    async fn live_rejects_bad_key() {
-        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+    #[test]
+    fn model_choice() {
+        assert_eq!(effective_model("whisper-large-v3", false), "whisper-large-v3");
+        assert_eq!(effective_model("whisper-large-v3-turbo", false), "whisper-large-v3-turbo");
+        assert_eq!(effective_model("whisper-large-v3-turbo", true), "whisper-large-v3");
+        assert_eq!(effective_model("something-retired", false), DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn segment_filtering() {
+        let json = serde_json::json!({ "segments": [
+            { "text": " Привет, мир.", "no_speech_prob": 0.01, "avg_logprob": -0.2 },
+            { "text": " шум", "no_speech_prob": 0.9, "avg_logprob": -1.5 },
+            { "text": " Продолжение следует...", "no_speech_prob": 0.3, "avg_logprob": -0.5 },
+        ]});
+        assert_eq!(extract_text(&json), "Привет, мир.");
+    }
+
+    #[test]
+    fn wait_formatting() {
+        assert_eq!(human_wait(Duration::from_secs_f64(2.4)), "через 2 с");
+        assert_eq!(human_wait(Duration::from_secs(400)), "через 7 мин");
+    }
+
+    fn tone_wav() -> Vec<u8> {
+        // 0.5 s of near-silence, 1 s of tone, 0.5 s of near-silence, at a 48 kHz device rate.
+        let samples: Vec<f32> = (0..96_000)
+            .map(|i| {
+                if (24_000..72_000).contains(&i) {
+                    (i as f32 * 0.05).sin() * 0.2
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
             let spec = hound::WavSpec {
@@ -339,25 +542,92 @@ mod tests {
                 sample_format: hound::SampleFormat::Int,
             };
             let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
-            for s in tone {
+            for s in samples {
                 w.write_sample((s * 32767.0) as i16).unwrap();
             }
             w.finalize().unwrap();
         }
-        let err = transcribe(cursor.into_inner(), "gsk_invalid_test_key", "ru", "", false)
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn silence_is_never_sent() {
+        // An invalid key would produce a 401 if anything went out; silence must stop earlier.
+        let silent = {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for _ in 0..96_000 {
+                w.write_sample(0i16).unwrap();
+            }
+            w.finalize().unwrap();
+            cursor.into_inner()
+        };
+        let mut trace = Trace::default();
+        let err = transcribe(silent, "not-a-key", DEFAULT_MODEL, "ru", "", false, &mut trace)
             .await
             .unwrap_err();
-        assert_eq!(err, "Groq: неверный API-ключ");
+        assert_eq!(err, speech::SILENT_CLIP);
+        assert!(trace.attempts.is_empty(), "nothing may be sent for silence");
     }
 
     #[test]
-    fn resample_and_silence() {
-        let silent = vec![0.0f32; 48_000];
-        let r = resample_to_16k(&silent, 48_000);
-        assert_eq!(r.len(), 16_000);
-        assert!(is_effectively_silent(&r));
-        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
-        assert!(!is_effectively_silent(&resample_to_16k(&tone, 48_000)));
-        assert!(is_effectively_silent(&vec![0.5f32; 1000]));
+    fn reset_durations() {
+        assert_eq!(parse_reset("7.66s"), Some(7.66));
+        assert!((parse_reset("2m59.56s").unwrap() - 179.56).abs() < 1e-9);
+        assert_eq!(parse_reset("1h2m3s"), Some(3723.0));
+        assert_eq!(parse_reset("250ms"), Some(0.25));
+        assert_eq!(parse_reset("12"), Some(12.0));
+        assert_eq!(parse_reset("soon"), None);
+        assert_eq!(parse_reset("5"), Some(5.0));
+        assert_eq!(parse_reset("3x"), None);
+    }
+
+    #[test]
+    fn limits_from_headers() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("x-ratelimit-limit-requests", "2000"),
+            ("x-ratelimit-remaining-requests", "1987"),
+            ("x-ratelimit-reset-requests", "9m21.6s"),
+            ("x-ratelimit-limit-audio-seconds", "7200"),
+            ("x-ratelimit-remaining-audio-seconds", "7199"),
+            ("x-ratelimit-reset-audio-seconds", "500ms"),
+            ("content-type", "application/json"),
+        ] {
+            h.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let l = Limits::from_headers(&h).unwrap();
+        assert_eq!(l.limit_requests, Some(2000));
+        assert_eq!(l.remaining_requests, Some(1987));
+        assert!((l.reset_requests_secs.unwrap() - 561.6).abs() < 1e-9);
+        assert_eq!(l.limit_audio_seconds, Some(7200));
+        assert_eq!(l.remaining_audio_seconds, Some(7199));
+        assert_eq!(l.reset_audio_secs, Some(0.5));
+        assert_eq!(l.raw.len(), 6, "every x-ratelimit header is kept, others are not");
+        assert_eq!(Limits::from_headers(&HeaderMap::new()), None);
+    }
+
+    /// Hits the real endpoint with a bogus key: proves URL, multipart shape and error mapping.
+    /// Run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_rejects_bad_key() {
+        prewarm().await;
+        for model in MODELS {
+            let mut trace = Trace::default();
+            let err = transcribe(tone_wav(), "gsk_invalid_test_key", model, "ru", "", false, &mut trace)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Groq: неверный API-ключ");
+            assert_eq!(trace.attempts.len(), 1, "a bad key must not be retried");
+            eprintln!("{} after prewarm: {:?}", model, trace.attempts);
+        }
     }
 }

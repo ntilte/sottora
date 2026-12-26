@@ -14,6 +14,8 @@ let currentState = State.IDLE;
 let autoHideTimer = null;
 let settingsOpen = false;
 let currentPort = 41215;
+// Must match speech::SILENT_CLIP in the Rust backend.
+const SILENT_CLIP = 'Тишина — запись не отправлена';
 
 document.addEventListener('DOMContentLoaded', () => {
   // DOM
@@ -132,8 +134,10 @@ document.addEventListener('DOMContentLoaded', () => {
         break;
       case State.ERROR:
         stateError.classList.remove('hidden');
+        // "Nothing was said" is a notice, not a failure: muted, and gone faster
+        stateError.classList.toggle('soft', !!data.soft);
         if (errorText) errorText.textContent = data.message || 'Unknown error';
-        autoHideTimer = setTimeout(() => { hideWindow(); setState(State.IDLE); }, 3000);
+        autoHideTimer = setTimeout(() => { hideWindow(); setState(State.IDLE); }, data.soft ? 1500 : 3000);
         break;
     }
 
@@ -396,6 +400,11 @@ document.addEventListener('DOMContentLoaded', () => {
             setState(State.IDLE);
           }, 250);
         } catch (e) {
+          // The speech gate found nothing to send — expected, not an error.
+          if (String(e) === SILENT_CLIP) {
+            setState(State.ERROR, { message: SILENT_CLIP, soft: true });
+            break;
+          }
           console.error(`[Sottora] stop_recording ERR: ${e}`);
           // A connect/timeout failure means the Python server died — resume health polling
           // instead of silently believing it is still online for the rest of the session.
@@ -540,6 +549,67 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  // --- Groq quota ---
+  // Groq reports the remaining daily requests in the headers of every response; the backend
+  // keeps the latest numbers (also across restarts) and pushes them after each dictation.
+  let groqLimits = null;
+
+  function formatWait(seconds) {
+    const s = Math.max(1, Math.round(seconds));
+    if (s < 90) return `${s} с`;
+    if (s < 90 * 60) return `${Math.round(s / 60)} мин`;
+    return `${Math.round(s / 3600)} ч`;
+  }
+
+  // Groq's quotas refill continuously ("reset" = time until full), so estimate where one is
+  // now from the last snapshot instead of showing a number that may be minutes old.
+  function quotaNow(limit, remaining, resetSecs, capturedAt) {
+    if (limit == null || remaining == null) return null;
+    const elapsed = Date.now() / 1000 - (capturedAt || 0);
+    let now = remaining;
+    if (resetSecs != null && resetSecs > 0) {
+      now = remaining + (limit - remaining) * Math.min(1, elapsed / resetSecs);
+    }
+    return { limit, now: Math.min(limit, Math.floor(now)), untilFull: resetSecs == null ? null : resetSecs - elapsed };
+  }
+
+  function groqQuotas() {
+    const l = groqLimits;
+    if (!l) return { requests: null, audio: null };
+    return {
+      requests: quotaNow(l.limit_requests, l.remaining_requests, l.reset_requests_secs, l.captured_at),
+      audio: quotaNow(l.limit_audio_seconds, l.remaining_audio_seconds, l.reset_audio_secs, l.captured_at),
+    };
+  }
+
+  const isLow = (q) => q && q.now <= q.limit * 0.1;
+
+  function formatGroqLimits() {
+    const { requests, audio } = groqQuotas();
+    if (!requests && !audio) return 'лимиты — после первой диктовки';
+    const n = (v) => v.toLocaleString('ru-RU');
+    const parts = [];
+    // Requests are per day; audio is seconds per hour, shown in minutes (fits the narrow footer)
+    if (requests) parts.push(`запросы ${n(requests.now)}/${n(requests.limit)}`);
+    if (audio) parts.push(`аудио ${Math.floor(audio.now / 60)}/${Math.floor(audio.limit / 60)} мин/ч`);
+    // Only worth mentioning when it's getting tight
+    const tight = [requests, audio].filter(q => isLow(q) && q.untilFull > 0);
+    if (tight.length) {
+      parts.push(`восстановится через ${formatWait(Math.max(...tight.map(q => q.untilFull)))}`);
+    }
+    return parts.join(' · ');
+  }
+
+  function showGroqStatus() {
+    if (!settingsOpen || engineStatus.engine !== 'groq') return;
+    if (!engineStatus.has_groq_key) {
+      setStatus('offline', 'Нет API-ключа Groq');
+      return;
+    }
+    const { requests, audio } = groqQuotas();
+    setStatus(isLow(requests) || isLow(audio) ? 'loading' : 'online', `Groq · ${formatGroqLimits()}`);
+  }
+
   async function pollServerOnce() {
     // States that waiting cannot change (cloud mode, model unloaded on purpose) stop the poll;
     // the backend's engine-changed event restarts it when the user changes them.
@@ -547,9 +617,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (engineStatus.engine === 'groq') {
       serverOnline = engineStatus.has_groq_key;
       stopBgPoll();
-      if (settingsOpen) {
-        setStatus(serverOnline ? 'online' : 'offline', serverOnline ? 'Groq API' : 'Нет API-ключа Groq');
-      }
+      showGroqStatus();
       renderEngineUi();
       return;
     }
@@ -978,7 +1046,13 @@ document.addEventListener('DOMContentLoaded', () => {
     lastStatusBarArgs = [model, device];
     if (settingsStatusbar && engineStatus.engine === 'groq') {
       const version = appVersion ? ` • v${appVersion}` : '';
-      settingsStatusbar.textContent = `Groq API • whisper-large-v3-turbo${version}`;
+      const groqModelEl = document.getElementById('settingGroqModel');
+      const translateEl = document.getElementById('settingTranslate');
+      // Translation always runs on full v3 (turbo can't translate), so show what is really used
+      const groqModel = (translateEl && translateEl.checked)
+        ? 'whisper-large-v3'
+        : (groqModelEl ? groqModelEl.value : 'whisper-large-v3-turbo');
+      settingsStatusbar.textContent = `Groq • ${groqModel}${version}`;
       return;
     }
     if (settingsStatusbar) {
@@ -1016,6 +1090,8 @@ document.addEventListener('DOMContentLoaded', () => {
       setChecked('settingAutoCopy', s.auto_copy);
       setChecked('settingAutostart', s.autostart);
       setChecked('settingTranslate', s.translate_to_english);
+      const groqModelEl = document.getElementById('settingGroqModel');
+      if (groqModelEl && s.groq_model) groqModelEl.value = s.groq_model;
 
       // Load dictionary tags from saved comma-separated strings
       const splitWords = (v) => (v || '').split(',').map(w => w.trim()).filter(Boolean);
@@ -1032,6 +1108,7 @@ document.addEventListener('DOMContentLoaded', () => {
       await updateModelOptionsLabels();
       await checkSelectedModelStatus();
       await refreshEngine();
+      try { groqLimits = await invoke('get_groq_limits'); } catch (e) { }
     } catch (e) {
       console.error(`[Sottora] get_settings ERR: ${e}`);
     }
@@ -1057,6 +1134,7 @@ document.addEventListener('DOMContentLoaded', () => {
       prompt: field('settingPrompt', 'value', ''),
       translatePrompt: field('settingTranslatePrompt', 'value', ''),
       translateToEnglish: field('settingTranslate', 'checked', false),
+      groqModel: field('settingGroqModel', 'value', 'whisper-large-v3-turbo'),
     };
   }
 
@@ -1148,6 +1226,15 @@ document.addEventListener('DOMContentLoaded', () => {
     settingTranslateEl.addEventListener('change', () => {
       renderTags(dictInput ? dictInput.value : '');
       autoSaveToggles();
+      renderEngineUi(); // the status bar shows which Groq model translation uses
+    });
+  }
+
+  const settingGroqModelEl = document.getElementById('settingGroqModel');
+  if (settingGroqModelEl) {
+    settingGroqModelEl.addEventListener('change', () => {
+      autoSaveToggles();
+      renderEngineUi();
     });
   }
 
@@ -1398,6 +1485,12 @@ document.addEventListener('DOMContentLoaded', () => {
     setStatus('loading', 'Перезапуск сервера...');
     // The server was just killed and respawned — resume polling until it answers again
     markServerOffline();
+  });
+
+  // Fresh quota after every Groq request
+  listen('groq-limits', (event) => {
+    groqLimits = event.payload;
+    showGroqStatus();
   });
 
   // Fired by the backend whenever the engine or the loaded state changes (tray item included)
